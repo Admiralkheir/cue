@@ -33,6 +33,8 @@ pub fn start() -> Option<(Tray, mpsc::UnboundedReceiver<Request>)> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod imp {
+    use std::sync::Arc;
+
     use anyhow::{Context, Result};
     use futures::channel::mpsc;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -60,7 +62,7 @@ mod imp {
 
         // Sends fail only once the app is shutting down and the receiver is gone.
         let menu_requests = requests.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let request = if event.id == SHOW_ID {
                 Request::ShowSettings
             } else if event.id == QUIT_ID {
@@ -69,7 +71,7 @@ mod imp {
                 return;
             };
             let _ = menu_requests.unbounded_send(request);
-        }));
+        })));
         // On Windows a left click opens the settings, and the menu is on the right button.
         // On macOS both buttons open the menu, as menu bar icons do there.
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
