@@ -8,8 +8,8 @@
 - [ ] Windows
 - [ ] Linux (experimental)
 
-<!-- If this fixes a bug, attach the log that showed it (Settings → Troubleshooting →
-Open log folder). Logs never contain API keys, screenshots, questions or answers. -->
+<!-- If this fixes a bug, attach the log that showed it (Settings → About → Logs →
+Open folder). Logs never contain API keys, screenshots, questions or answers. -->
 
 ## Checklist
 

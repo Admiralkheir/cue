@@ -14,31 +14,33 @@ publish = false
 [workspace.dependencies]
 cue-core = { path = "crates/cue-core" }
 
-# gpui-kit re-exports gpui (the gpui-pre weekly Zed snapshot) plus gpui-component.
-# gpui_platform must stay on the exact gpui-pre version gpui-kit pins.
-gpui-kit = "0.8.0"
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9" }
+# Rune has no releases yet: apps pin a commit of its `dev` branch. `rune`, `rune-kit` and every
+# `[patch.crates-io]` line below must name the same commit; see "Bumping Rune" in CONTRIBUTING.md.
+# Without Rune's audio and video decoding, SVG images and Linux spell checking, which Cue
+# doesn't use: they'd add a few megabytes to the app.
+rune = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e", default-features = false, features = [
+    "accessibility",
+    "embedded-fonts",
+    "metal-backend",
+    "png",
+    "dbus",
+    "x11",
+    "wayland-csd-title",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e", default-features = false, features = ["markdown"] }
 
-raw-window-handle = { version = "0.6", features = ["std"] }
-# Native window tweaks GPUI doesn't expose; versions match what gpui-pre already pulls in.
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace"] }
+# The little of the platform Rune doesn't cover: the frontmost app on macOS and the
+# single-instance event on Windows.
+objc2-app-kit = { version = "0.3.2", features = ["NSRunningApplication", "NSWorkspace"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_System_Threading",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-global-hotkey = "0.10"
-# The notification-area (Windows) and menu bar (macOS) icon. Without the default
-# libappindicator feature, so Linux builds need no extra GTK packages.
-tray-icon = { version = "0.27", default-features = false }
 xcap = "0.9.8"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-futures = "0.3"
 ureq = "3.4"
 keyring = "4.2"
 base64 = "0.23"
@@ -56,3 +58,17 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "1.1"
 tempfile = "3"
+
+# Rune builds against its own patched copies of these crates, and Cargo doesn't apply a
+# dependency's patches to the workspace that uses it, so they are repeated here. The list
+# mirrors `[patch.crates-io]` in Rune's root Cargo.toml at the pinned commit.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }

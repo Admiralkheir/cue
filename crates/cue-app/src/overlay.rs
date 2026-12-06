@@ -3,33 +3,52 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use cue_core::providers::{self, Completion, Event, Options, ProviderError, Search, StopReason};
 use cue_core::search::SearxNg;
 use cue_core::{
-    AnswerSettings, Capture, Conversation, OverlayPosition, ProviderAccount, Role, Tier,
-    WebSearchMode, capture_focused_window, secrets,
+    AnswerSettings, Capture, CaptureError, Conversation, OverlayPosition, ProviderAccount, Role,
+    Tier, WebSearchMode, capture_focused_window, secrets,
 };
-use futures::StreamExt;
-use futures::channel::mpsc;
-use gpui_kit::base::Root;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
-use gpui_kit::*;
+use rune::{
+    Align, Availability, ConfiguredOverlay, Cursor, Cx, El, Key, KeyEvent, KeyPolicy, OverlayInput,
+    OverlayOptions, OverlayPlacement, OverlaySpec, Pixels, ScreenEdge, ScrollSpec, SurfaceFit,
+    TextEdit, TextStyle, Tx, col, el, icon, row, text,
+};
+use rune_kit::{
+    Badge, BadgeVariant, IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Markdown,
+    Spinner, TextInput, glyphs,
+};
 
-use crate::app_state::AppState;
+use crate::app_state::Hub;
+use crate::hotkeys::{self, Press};
 use crate::themes::{self, OverlayTheme};
-use crate::{game_editor, hotkeys, platform};
+use crate::{game_editor, platform, ui};
 
-const SIZE: Size<Pixels> = Size {
-    width: px(420.),
-    height: px(600.),
-};
-const MARGIN: Pixels = px(24.);
+/// The overlay's window, in points. Only the panel inside it is drawn and takes clicks; the
+/// rest stays clear, for the panel to grow into.
+const SIZE: (f32, f32) = (420.0, 600.0);
+const MARGIN: f32 = 24.0;
 /// How long the overlay has to sit still after a drag before its position is saved.
 const SAVE_POSITION_AFTER: Duration = Duration::from_millis(500);
+/// The thumbnail of the capture, in points; decoded at twice that for sharp displays.
+const THUMBNAIL: (f32, f32) = (96.0, 54.0);
+
+const PANEL_KEY: &str = "panel";
+const QUESTION_KEY: &str = "question";
+const CONVERSATION_KEY: &str = "conversation";
+
+/// Questions offered under a fresh capture, for when typing mid-game is a chore.
+const SUGGESTIONS: [&str; 3] = [
+    "What should I do here?",
+    "Explain what's on screen",
+    "Any tips for this part?",
+];
+
+const TITLE: TextStyle = TextStyle::new(14.0, 600.0);
+const BODY: TextStyle = TextStyle::new(13.0, 400.0);
+const SMALL: TextStyle = TextStyle::new(11.5, 400.0);
 
 enum Status {
     Idle,
@@ -43,7 +62,7 @@ struct Session {
     id: u64,
     tier: Tier,
     capture: Capture,
-    thumbnail: Arc<Image>,
+    thumbnail: Option<Pixels>,
     conversation: Conversation,
     /// The answer still streaming in; it joins `conversation` once complete.
     pending: Option<Pending>,
@@ -51,6 +70,8 @@ struct Session {
 }
 
 struct Pending {
+    /// Which request this is, so a stopped one that reports late isn't taken for the next.
+    request: u64,
     text: String,
     /// A web search is running: its query, or an empty one when the provider doesn't say.
     searching: Option<String>,
@@ -68,108 +89,68 @@ enum Note {
     Error(String),
 }
 
+/// The capture's thumbnail as RGBA pixels, decoded off the UI thread.
+struct Thumbnail {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
 pub struct Overlay {
+    hub: Hub,
     click_through: bool,
     /// An answer stays on screen after the player went back to the game without Esc.
     left_on_screen: bool,
     /// Esc hid the overlay; it stays hidden until a hotkey or the settings bring it back.
     hidden: bool,
+    /// Key presses go to the overlay.
+    has_keyboard: bool,
     status: Status,
     next_session_id: u64,
-    input: Entity<InputState>,
-    scroll: ScrollHandle,
-    /// Bumped on every move, so only the last move of a drag gets saved.
-    position_saves: u64,
-    _subscriptions: Vec<Subscription>,
+    next_request: u64,
+    input: TextEdit,
+    /// Where the overlay is on screen, once it has been laid out.
+    origin: Option<(f32, f32)>,
+    moved_at: Instant,
+    /// A thread is waiting for the overlay to stop moving, to save where it ended up.
+    saving_position: bool,
 }
 
 impl Overlay {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Ask about this screen…"));
-        let on_enter =
-            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.submit(window, cx);
-                }
-            });
-        let on_move = cx.observe_window_bounds(window, |this, window, cx| {
-            this.save_position_later(window, cx)
-        });
-        let on_deactivate = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
-                this.leave(window, cx);
-            }
-        });
+    pub fn new(hub: Hub) -> Self {
         Self {
+            hub,
             click_through: true,
             left_on_screen: false,
             hidden: false,
+            has_keyboard: false,
             status: Status::Idle,
             next_session_id: 0,
-            input,
-            scroll: ScrollHandle::new(),
-            position_saves: 0,
-            _subscriptions: vec![on_enter, on_move, on_deactivate],
+            next_request: 0,
+            input: TextEdit::new(""),
+            origin: None,
+            moved_at: Instant::now(),
+            saving_position: false,
         }
-    }
-
-    /// Remembers where the player dragged the overlay, once it has stopped moving.
-    fn save_position_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.position_saves += 1;
-        let save = self.position_saves;
-        let origin = window.bounds().origin;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_POSITION_AFTER).await;
-            this.update(cx, |this, cx| {
-                if this.position_saves != save {
-                    return;
-                }
-                let state = cx.global_mut::<AppState>();
-                let position = OverlayPosition {
-                    x: f32::from(origin.x),
-                    y: f32::from(origin.y),
-                };
-                if state.config.overlay.position == Some(position) {
-                    return;
-                }
-                state.config.overlay.position = Some(position);
-                if let Err(err) = state.save() {
-                    tracing::error!("couldn't save the overlay position: {err:#}");
-                }
-            })
-        })
-        .detach();
     }
 
     pub fn click_through(&self) -> bool {
         self.click_through
     }
 
-    pub fn set_click_through(
-        &mut self,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let applied = platform::set_click_through(window, enabled, cx)?;
+    /// Lets mouse events fall through the overlay to whatever is underneath it, the game,
+    /// or has the panel take them.
+    pub fn set_click_through(&mut self, enabled: bool) {
         self.click_through = enabled;
-        cx.notify();
-        // On Windows the change only lands after this update. If it fails there, the window
-        // does the opposite of what was asked, so record that instead.
-        cx.spawn(async move |this, cx| {
-            if let Err(err) = applied.await {
-                tracing::warn!("couldn't change click-through: {err:#}");
-                this.update(cx, |overlay, cx| {
-                    if overlay.click_through == enabled {
-                        overlay.click_through = !enabled;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
-        })
-        .detach();
-        Ok(())
+        self.hub.state().overlay_click_through = enabled;
+        self.hub.overlay().set_input(if enabled {
+            OverlayInput::None
+        } else {
+            // The panel is the one region; around it clicks still reach the game.
+            OverlayInput::Regions
+        });
+        // The settings window shows which it is.
+        self.hub.settings().update(|_, _| {});
     }
 
     fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
@@ -179,13 +160,21 @@ impl Overlay {
         }
     }
 
-    /// Answers a hotkey press: captures the game and starts a new conversation about it.
+    /// Answers a hotkey press.
+    pub fn press(&mut self, press: Press, tx: &mut Tx) {
+        match press {
+            Press::Ask(tier) => self.ask(tier, tx),
+            Press::Show => self.show(tx),
+        }
+    }
+
+    /// Captures the game and starts a new conversation about it.
     ///
     /// When an answer was left on screen, the press brings that conversation back instead,
     /// for a follow-up or Esc; pressing again from there captures anew.
-    pub fn ask(&mut self, tier: Tier, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask(&mut self, tier: Tier, tx: &mut Tx) {
         if self.left_on_screen {
-            self.show(window, cx);
+            self.show(tx);
             return;
         }
         match &self.status {
@@ -198,54 +187,55 @@ impl Overlay {
             _ => {}
         }
         self.status = Status::Capturing(tier);
-        cx.notify();
+        // A hotkey isn't input in this window, so the change has to ask for its motion.
+        tx.animated();
 
         // Capture before showing the overlay: on Windows, focusing it first would make
         // the overlay the foreground window instead of the game.
         let own_pid = std::process::id();
-        // Read on the main thread, where AppKit keeps it current.
+        // Read here, on the main thread, where AppKit keeps it current.
         let frontmost_pid = platform::frontmost_app_pid();
-        let capture =
-            cx.background_spawn(async move { capture_focused_window(own_pid, frontmost_pid) });
-        cx.spawn_in(window, async move |this, cx| {
-            let capture = capture.await;
-            update_in_overlay(&this, cx, |overlay, window, cx| {
-                overlay.start_session(tier, capture, window, cx)
-            })
-        })
-        .detach();
+        let overlay = self.hub.overlay().clone();
+        in_background("cue-capture", move || {
+            let capture = capture_focused_window(own_pid, frontmost_pid);
+            let thumbnail = capture.as_ref().ok().and_then(thumbnail_of);
+            overlay.update(move |overlay, tx| overlay.start_session(tier, capture, thumbnail, tx));
+        });
     }
 
     fn start_session(
         &mut self,
         tier: Tier,
-        capture: Result<Capture, cue_core::CaptureError>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        capture: Result<Capture, CaptureError>,
+        thumbnail: Option<Thumbnail>,
+        tx: &mut Tx,
     ) {
         self.status = match capture {
             Ok(capture) => {
                 self.next_session_id += 1;
-                let jpeg = capture.frame.jpeg.clone();
-                let state = cx.global_mut::<AppState>();
-                state.remember_window(&capture.app_name, &capture.title);
-                let game = state.config.game_for(&capture.app_name, &capture.title);
-                tracing::info!(
-                    app = %capture.app_name,
-                    profile = game.is_some(),
-                    width = capture.frame.width,
-                    height = capture.frame.height,
-                    kb = capture.frame.jpeg.len() / 1024,
-                    "captured the game window"
-                );
-                let conversation = Conversation::about(&capture, game);
+                let conversation = {
+                    let mut state = self.hub.state();
+                    state.remember_window(&capture.app_name, &capture.title);
+                    let game = state.config.game_for(&capture.app_name, &capture.title);
+                    tracing::info!(
+                        app = %capture.app_name,
+                        profile = game.is_some(),
+                        width = capture.frame.width,
+                        height = capture.frame.height,
+                        kb = capture.frame.jpeg.len() / 1024,
+                        "captured the game window"
+                    );
+                    Conversation::about(&capture, game)
+                };
                 // The settings window lists recently captured windows.
-                cx.refresh_windows();
+                self.hub.settings().update(|_, _| {});
                 Status::Session(Box::new(Session {
                     id: self.next_session_id,
                     tier,
                     conversation,
-                    thumbnail: Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg)),
+                    thumbnail: thumbnail.map(|thumbnail| {
+                        Pixels::from_rgba(thumbnail.width, thumbnail.height, thumbnail.rgba)
+                    }),
                     capture,
                     pending: None,
                     note: None,
@@ -257,38 +247,47 @@ impl Overlay {
             }
         };
 
-        self.hidden = false;
-        let shown = platform::show_and_focus(window, cx)
-            .and_then(|()| self.set_click_through(false, window, cx));
-        if let Err(err) = shown {
-            tracing::warn!("couldn't bring up the overlay: {err:#}");
-        }
-        self.input.update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
+        self.bring_up(tx);
+        tx.animated();
 
         // The OS may refuse to hand Cue the keyboard. Clicking the panel still works, since
-        // a click gives a non-activating panel the keyboard without activating Cue.
+        // a click gives the overlay the keyboard without activating Cue.
         let id = self.next_session_id;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(400))
-                .await;
-            update_in_overlay(&this, cx, |overlay, window, cx| {
-                if platform::has_keyboard(window) {
-                    return;
+        let overlay = self.hub.overlay().clone();
+        in_background("cue-keyboard-check", move || {
+            std::thread::sleep(Duration::from_millis(400));
+            overlay.update_if(move |overlay, tx| {
+                if overlay.has_keyboard {
+                    return false;
                 }
-                if let Some(session) = overlay.session_mut(id) {
-                    session.note =
-                        Some(Note::Info("Click the question box to start typing.".into()));
-                    cx.notify();
-                }
-            })
-        })
-        .detach();
+                let Some(session) = overlay.session_mut(id) else {
+                    return false;
+                };
+                session.note = Some(Note::Info("Click the question box to start typing.".into()));
+                tx.animated();
+                true
+            });
+        });
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let question = self.input.read(cx).value().trim().to_owned();
+    /// Shows the overlay and asks for the keyboard, so the player can type.
+    ///
+    /// The overlay takes the keys without Cue becoming the active app where the platform
+    /// allows it (macOS); elsewhere the game loses focus until the overlay is hidden again.
+    fn bring_up(&mut self, tx: &mut Tx) {
+        self.hidden = false;
+        self.left_on_screen = false;
+        let overlay = self.hub.overlay().clone();
+        overlay.show();
+        self.set_click_through(false);
+        overlay.request_keys();
+        self.input.focused = true;
+        tx.focus_when_shown(QUESTION_KEY, false);
+    }
+
+    fn submit(&mut self, tx: &mut Tx) {
+        let question = self.input.text.trim().to_owned();
+        let hub = self.hub.clone();
         let Status::Session(session) = &mut self.status else {
             return;
         };
@@ -296,16 +295,20 @@ impl Overlay {
             return;
         }
 
-        let config = &cx.global::<AppState>().config;
-        let game = config.game_for(&session.capture.app_name, &session.capture.title);
-        // Notes may have changed since the capture.
-        session.conversation.refresh_game(&session.capture, game);
-        let target = config.model_for_game(session.tier, game).and_then(|model| {
-            Some((
-                config.account(&model.account_id)?.clone(),
-                model.model.clone(),
-            ))
-        });
+        let (target, answers) = {
+            let state = hub.state();
+            let config = &state.config;
+            let game = config.game_for(&session.capture.app_name, &session.capture.title);
+            // Notes may have changed since the capture.
+            session.conversation.refresh_game(&session.capture, game);
+            let target = config.model_for_game(session.tier, game).and_then(|model| {
+                Some((
+                    config.account(&model.account_id)?.clone(),
+                    model.model.clone(),
+                ))
+            });
+            (target, config.answers.clone())
+        };
         let Some((account, model)) = target else {
             let tier = match session.tier {
                 Tier::Fast => "fast",
@@ -314,29 +317,28 @@ impl Overlay {
             session.note = Some(Note::Error(format!(
                 "Pick a {tier} model in Cue's settings first."
             )));
-            cx.notify();
             return;
         };
 
         session.conversation.push(Role::User, question);
         let cancel = Arc::new(AtomicBool::new(false));
+        self.next_request += 1;
+        let request = self.next_request;
         session.pending = Some(Pending {
+            request,
             text: String::new(),
             searching: None,
             cancel: cancel.clone(),
         });
         session.note = None;
         let (id, tier, conversation) = (session.id, session.tier, session.conversation.clone());
-        let answers = config.answers.clone();
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.scroll.scroll_to_bottom();
-        cx.notify();
+        self.input.clear();
+        tx.scroll_to_bottom(CONVERSATION_KEY);
 
-        let (updates_tx, mut updates) = mpsc::unbounded::<Update>();
         // Shown under the answer, so it's clear which key paid for it.
         let label = format!("{model} · {}", account.display_name());
-        let request = cx.background_spawn(async move {
+        let overlay = hub.overlay().clone();
+        in_background("cue-request", move || {
             let question = Question {
                 account: &account,
                 model: &model,
@@ -344,30 +346,43 @@ impl Overlay {
                 answers: &answers,
                 conversation: &conversation,
             };
-            request_answer(question, &cancel, &updates_tx).map(|completion| (label, completion))
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(update) = updates.next().await {
-                if this
-                    .update(cx, |overlay, cx| overlay.apply(id, update, cx))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            let result = request.await;
-            update_in_overlay(&this, cx, |overlay, window, cx| {
-                overlay.finish(id, result, window, cx)
+            let result = request_answer(question, &cancel, &|update| {
+                overlay.update(move |overlay, _| overlay.apply(id, request, update));
             })
-            .ok();
-        })
-        .detach();
+            .map(|completion| (label, completion));
+            overlay.update(move |overlay, tx| overlay.finish(id, request, result, tx));
+        });
     }
 
-    fn apply(&mut self, id: u64, update: Update, cx: &mut Context<Self>) {
+    /// Asks one of the suggested questions.
+    fn suggest(&mut self, question: &str, tx: &mut Tx) {
+        self.input.replace_text(question);
+        self.submit(tx);
+    }
+
+    /// Stops the answer on its way. What has arrived stays; with nothing yet, the question
+    /// goes back into the box.
+    fn stop(&mut self) {
+        let Status::Session(session) = &mut self.status else {
+            return;
+        };
+        let Some(pending) = session.pending.take() else {
+            return;
+        };
+        pending.cancel.store(true, Ordering::Relaxed);
+        if !pending.text.is_empty() {
+            session.conversation.push(Role::Assistant, pending.text);
+            session.note = Some(Note::Info("Stopped.".into()));
+        } else if let Some(question) = session.conversation.turns.pop() {
+            self.input.replace_text(question.text);
+        }
+    }
+
+    fn apply(&mut self, id: u64, request: u64, update: Update) {
         let Some(pending) = self
             .session_mut(id)
             .and_then(|session| session.pending.as_mut())
+            .filter(|pending| pending.request == request)
         else {
             return;
         };
@@ -378,23 +393,27 @@ impl Overlay {
             }
             Update::Searching(query) => pending.searching = Some(query.unwrap_or_default()),
         }
-        self.scroll.scroll_to_bottom();
-        cx.notify();
     }
 
     fn finish(
         &mut self,
         id: u64,
+        request: u64,
         result: Result<(String, Completion), String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        tx: &mut Tx,
     ) {
         let Some(session) = self.session_mut(id) else {
             return;
         };
-        let Some(pending) = session.pending.take() else {
+        // A request that was stopped has nothing left to finish.
+        let Some(pending) = session
+            .pending
+            .take_if(|pending| pending.request == request)
+        else {
             return;
         };
+        // The usage note rises in under the answer.
+        tx.animated();
 
         let completion = match result {
             Ok((label, completion)) => Some((label, completion)),
@@ -405,18 +424,13 @@ impl Overlay {
         };
         let answered = matches!(&completion, Some((_, c)) if c.stop != StopReason::Cancelled)
             && !pending.text.is_empty();
+        let mut unanswered = None;
         if answered {
             session.conversation.push(Role::Assistant, pending.text);
         } else if let Some(question) = session.conversation.turns.pop() {
             // No answer: put the question back so it can be retried or edited.
-            let question = question.text;
-            self.input
-                .update(cx, |input, cx| input.set_value(question, window, cx));
+            unanswered = Some(question.text);
         }
-
-        let Some(session) = self.session_mut(id) else {
-            return;
-        };
         if let Some((label, Completion { stop, usage })) = completion {
             session.note = match stop {
                 StopReason::EndTurn => {
@@ -441,25 +455,23 @@ impl Overlay {
                 StopReason::Other(reason) => Some(Note::Info(format!("Stopped: {reason}"))),
             };
         }
+        if let Some(question) = unanswered {
+            self.input.replace_text(question);
+        }
         // The finished answer can lay out a little taller than the streamed text did.
-        self.scroll.scroll_to_bottom();
-        cx.notify();
+        tx.scroll_to_bottom(CONVERSATION_KEY);
     }
 
     /// Brings the overlay back without a new capture. With a capture on hand it takes the
     /// keyboard, so the conversation can go on; otherwise it just shows the hint.
-    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hidden = false;
-        self.left_on_screen = false;
-        let shown = if matches!(self.status, Status::Session(_)) {
-            platform::show_and_focus(window, cx)
-                .and_then(|()| self.set_click_through(false, window, cx))
-                .map(|()| self.input.update(cx, |input, cx| input.focus(window, cx)))
+    pub fn show(&mut self, tx: &mut Tx) {
+        tx.animated();
+        if matches!(self.status, Status::Session(_)) {
+            self.bring_up(tx);
         } else {
-            platform::show(window, cx)
-        };
-        if let Err(err) = shown {
-            tracing::warn!("couldn't show the overlay: {err:#}");
+            self.hidden = false;
+            self.left_on_screen = false;
+            self.hub.overlay().show();
         }
     }
 
@@ -469,7 +481,7 @@ impl Overlay {
     /// stops catching the clicks meant for the game underneath; a hotkey brings it back
     /// (see [`Self::ask`]). With nothing to read, say a capture that was never asked about,
     /// the overlay just goes away.
-    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn leave(&mut self) {
         // Hiding the overlay takes its focus too; that isn't the player leaving it.
         if self.hidden {
             return;
@@ -486,39 +498,216 @@ impl Overlay {
             Status::Idle | Status::Capturing(_) | Status::Failed(_) => false,
         };
         if !has_answer {
-            self.dismiss(window, cx);
+            // The idle hint never had the keyboard, so there's nothing to leave.
+            if !matches!(self.status, Status::Idle | Status::Capturing(_)) {
+                self.dismiss();
+            }
             return;
         }
         self.left_on_screen = true;
-        if !self.click_through
-            && let Err(err) = self.set_click_through(true, window, cx)
-        {
-            tracing::warn!("couldn't let clicks through the overlay: {err:#}");
+        if !self.click_through {
+            self.set_click_through(true);
         }
     }
 
     /// Hides the overlay and hands the keyboard back to the game.
-    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss(&mut self) {
         self.hidden = true;
         self.left_on_screen = false;
-        let hidden =
-            platform::hide(window, cx).and_then(|()| self.set_click_through(true, window, cx));
-        if let Err(err) = hidden {
-            tracing::warn!("couldn't hide the overlay: {err:#}");
-        }
+        self.hub.overlay().hide();
+        self.set_click_through(true);
     }
 
-    fn render_session(
-        &self,
-        session: &Session,
-        theme: &OverlayTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let capture = &session.capture;
-        let game = cx
-            .global::<AppState>()
-            .config
-            .game_for(&capture.app_name, &capture.title);
+    /// Remembers where the player dragged the overlay, once it has stopped moving.
+    fn moved_to(&mut self, x: f32, y: f32) {
+        if self.origin == Some((x, y)) {
+            return;
+        }
+        // The first report is where the overlay opened, not a move.
+        let opened = self.origin.is_none();
+        self.origin = Some((x, y));
+        if opened {
+            return;
+        }
+        self.moved_at = Instant::now();
+        if self.saving_position {
+            return;
+        }
+        self.saving_position = true;
+        let overlay = self.hub.overlay().clone();
+        in_background("cue-save-position", move || {
+            loop {
+                std::thread::sleep(SAVE_POSITION_AFTER);
+                let (settled_tx, settled) = std::sync::mpsc::channel();
+                overlay.update_if(move |overlay, _| {
+                    let _ = settled_tx.send(overlay.save_position_if_settled());
+                    false
+                });
+                // The overlay is gone when nothing answers.
+                if settled.recv().unwrap_or(true) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Saves the position unless the overlay moved again in the meantime. Returns whether
+    /// it has settled.
+    fn save_position_if_settled(&mut self) -> bool {
+        if self.moved_at.elapsed() < SAVE_POSITION_AFTER {
+            return false;
+        }
+        self.saving_position = false;
+        let Some((x, y)) = self.origin else {
+            return true;
+        };
+        let position = OverlayPosition { x, y };
+        let mut state = self.hub.state();
+        if state.config.overlay.position != Some(position) {
+            state.config.overlay.position = Some(position);
+            if let Err(err) = state.save() {
+                tracing::error!("couldn't save the overlay position: {err:#}");
+            }
+        }
+        true
+    }
+}
+
+/// Runs `work` off the UI thread.
+fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(err) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        tracing::error!("couldn't start the {name} thread: {err}");
+    }
+}
+
+/// A small copy of the capture, cropped to the thumbnail's shape.
+fn thumbnail_of(capture: &Capture) -> Option<Thumbnail> {
+    let image = image::load_from_memory_with_format(&capture.frame.jpeg, image::ImageFormat::Jpeg)
+        .inspect_err(|err| tracing::warn!("couldn't decode the capture for its thumbnail: {err}"))
+        .ok()?;
+    let (width, height) = (THUMBNAIL.0 as u32 * 2, THUMBNAIL.1 as u32 * 2);
+    let small = image
+        .resize_to_fill(width, height, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    Some(Thumbnail {
+        width: small.width(),
+        height: small.height(),
+        rgba: small.into_raw(),
+    })
+}
+
+fn label(content: impl Into<String>, style: TextStyle, color: rune::Color) -> El {
+    text(content.into())
+        .font(style)
+        .color(color)
+        .wrap()
+        .w_full()
+}
+
+/// Keycaps in the overlay's quiet style, then what they do.
+fn key_hint(k: &Kit, theme: &OverlayTheme, key: &str, keys: &[String], does: &str) -> El {
+    row()
+        .key(key)
+        .gap(6.0)
+        .items_center()
+        .child(Keybind::new(keys).variant(KeybindVariant::Neutral).build(k))
+        .child(text(does).font(SMALL).color(theme.muted()))
+}
+
+/// A spinner beside what the overlay is waiting for.
+fn waiting(k: &Kit, theme: &OverlayTheme, key: &str, what: impl Into<String>) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .transition(ui::rise())
+        .child(Spinner::new().size(14.0).color(theme.accent()).build(k))
+        .child(
+            text(what.into())
+                .font(BODY)
+                .color(theme.muted())
+                .wrap()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+/// The player's own words, set apart from the answers on the right.
+fn question_bubble(theme: &OverlayTheme, key: String, question: &str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .justify_end()
+        .transition(ui::rise())
+        .child(
+            el().key("bubble")
+                .max_w(310.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(12.0)
+                .fill(theme.accent().alpha(0.18))
+                .child(
+                    text(question.to_owned())
+                        .font(BODY)
+                        .color(theme.text())
+                        .wrap(),
+                ),
+        )
+}
+
+fn suggestions(theme: &'static OverlayTheme) -> El {
+    let chips = SUGGESTIONS
+        .into_iter()
+        .enumerate()
+        .map(|(index, question)| {
+            el().key(format!("suggestion-{index}"))
+                .role("button")
+                .label(question)
+                .focusable(true)
+                .px(10.0)
+                .py(5.0)
+                .radius(13.0)
+                .border(1.0, theme.border())
+                .hover(theme.text().alpha(0.08))
+                .press_scale(0.97)
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |overlay: &mut Overlay, tx| overlay.suggest(question, tx))
+                .child(text(question).font(SMALL).color(theme.text()))
+        });
+    col()
+        .key("suggestions")
+        .w_full()
+        .gap(8.0)
+        .transition(ui::rise())
+        .child(
+            text("Ask anything, or start with one of these")
+                .font(SMALL)
+                .color(theme.muted()),
+        )
+        .child(
+            row()
+                .key("chips")
+                .w_full()
+                .flex_wrap()
+                .gap(6.0)
+                .children(chips),
+        )
+}
+
+fn session_view(
+    session: &Session,
+    overlay: &Overlay,
+    theme: &'static OverlayTheme,
+    k: &Kit,
+    resume: &[String],
+) -> El {
+    let hub = &overlay.hub;
+    let capture = &session.capture;
+    let (title, notes_label) = {
+        let state = hub.state();
+        let game = state.config.game_for(&capture.app_name, &capture.title);
         // A profile names the game; otherwise show what was captured.
         let title = match game {
             Some(game) => game.name.clone(),
@@ -532,197 +721,414 @@ impl Overlay {
             Some(_) => "Add notes",
             None => "Add a profile",
         };
-        let (app, window_title) = (capture.app_name.clone(), capture.title.clone());
-        let turns = session
-            .conversation
-            .turns
-            .iter()
-            .enumerate()
-            .map(|(index, turn)| match turn.role {
-                Role::User => div()
-                    .text_sm()
-                    .text_color(rgb(theme.muted))
-                    .child(format!("› {}", turn.text))
-                    .into_any_element(),
-                Role::Assistant => {
-                    TextView::markdown(("turn", index), turn.text.clone()).into_any_element()
-                }
-            });
-        // Keyed like the turn it becomes, so finishing keeps the rendered text instead of
-        // building it again.
-        let pending_index = session.conversation.turns.len();
-        let pending = session.pending.as_ref().map(|pending| {
-            let status = match pending.searching.as_deref() {
-                Some("") => Some("Searching the web…".to_owned()),
-                Some(query) => Some(format!("Searching the web for “{query}”…")),
-                None if pending.text.is_empty() => Some("Thinking…".to_owned()),
-                None => None,
-            };
-            let status =
-                status.map(|status| div().text_sm().text_color(rgb(theme.muted)).child(status));
-            let text = (!pending.text.is_empty())
-                .then(|| TextView::markdown(("turn", pending_index), pending.text.clone()));
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(text)
-                .children(status)
-        });
+        (title, notes_label)
+    };
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
+    let mut thumbnail = el()
+        .key("thumbnail")
+        .size(THUMBNAIL.0, THUMBNAIL.1)
+        .clip_rounded(6.0)
+        .fill(theme.border());
+    if let Some(pixels) = &session.thumbnail {
+        thumbnail = thumbnail.pixels_fit(pixels, SurfaceFit::Fill);
+    }
+    let (app, window_title) = (capture.app_name.clone(), capture.title.clone());
+    let about = col()
+        .key("about")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(title).font(BODY).color(theme.text()).truncate())
+        .child(
+            text(format!(
+                "Captured at {}×{}",
+                capture.frame.width, capture.frame.height,
+            ))
+            .font(SMALL)
+            .color(theme.muted()),
+        )
+        .child(
+            row().child(
+                text(notes_label)
+                    .key("game-notes")
+                    .role("link")
+                    .font(SMALL)
+                    .color(theme.accent())
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |overlay: &mut Overlay| {
+                        game_editor::edit_window(&overlay.hub, &app, &window_title)
+                    }),
+            ),
+        );
+
+    let turns = session
+        .conversation
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| match turn.role {
+            Role::User => question_bubble(theme, format!("turn-{index}"), &turn.text),
+            Role::Assistant => col()
+                .key(format!("turn-{index}"))
+                .w_full()
+                .child(Markdown::new(turn.text.clone()).selectable(true).build(k)),
+        });
+    // A direct child of the conversation, keyed like the turn it becomes, so finishing
+    // keeps the rendered text instead of building it again.
+    let pending_index = session.conversation.turns.len();
+    let pending_answer = session
+        .pending
+        .as_ref()
+        .filter(|pending| !pending.text.is_empty())
+        .map(|pending| {
+            col().key(format!("turn-{pending_index}")).w_full().child(
+                Markdown::new(pending.text.clone())
+                    .streaming(true)
+                    .selectable(true)
+                    .build(k),
+            )
+        });
+    let status = session
+        .pending
+        .as_ref()
+        .and_then(|pending| match pending.searching.as_deref() {
+            Some("") => Some("Searching the web…".to_owned()),
+            Some(query) => Some(format!("Searching the web for “{query}”…")),
+            None if pending.text.is_empty() => Some("Thinking…".to_owned()),
+            None => None,
+        })
+        .map(|status| waiting(k, theme, "status", status));
+    let fresh = session.conversation.turns.is_empty() && session.pending.is_none();
+
+    let note = session.note.as_ref().map(|note| {
+        match note {
+            Note::Info(text) => label(text.clone(), SMALL, theme.muted()),
+            Note::Error(text) => label(text.clone(), SMALL, theme.error()),
+        }
+        .key("note")
+        .transition(ui::rise())
+    });
+
+    // Back in the game, the panel is only there to be read: the question box gives way to
+    // how to pick the conversation up again.
+    let composer = if overlay.left_on_screen {
+        row()
+            .key("resume")
+            .w_full()
+            .transition(ui::rise())
+            .child(key_hint(
+                k,
+                theme,
+                "resume-keys",
+                resume,
+                "to reply or hide",
+            ))
+    } else {
+        let action = if session.pending.is_some() {
+            IconButton::new(&ui::STOP)
+                .label("Stop answering")
+                .on_press(Overlay::stop)
+                .build(k)
+        } else {
+            IconButton::new(&ui::SEND)
+                .label("Send")
+                .on_press_tx(|overlay: &mut Overlay, tx| overlay.submit(tx))
+                .build(k)
+        };
+        col()
+            .key("composer")
+            .w_full()
+            .gap(8.0)
             .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .items_center()
+                el().key(QUESTION_KEY).w_full().child(
+                    TextInput::new(&overlay.input)
+                        .width(None)
+                        .label("Question")
+                        .placeholder("Ask about this screen…")
+                        .trailing(action)
+                        .on_edit(|overlay: &mut Overlay| &mut overlay.input)
+                        .on_submit(|overlay: &mut Overlay, tx| overlay.submit(tx))
+                        .build(k),
+                ),
+            )
+            .child(
+                row()
+                    .key("keys")
+                    .gap(12.0)
+                    .child(key_hint(k, theme, "send-key", &["↩".to_owned()], "send"))
+                    .child(key_hint(k, theme, "hide-key", &["Esc".to_owned()], "hide")),
+            )
+    };
+
+    col()
+        .key(format!("session-{}", session.id))
+        .w_full()
+        .gap(12.0)
+        .transition(ui::rise())
+        .child(
+            row()
+                .key("capture")
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(thumbnail)
+                .child(about),
+        )
+        .child(
+            col()
+                .key(CONVERSATION_KEY)
+                .w_full()
+                .gap(10.0)
+                .max_h(320.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .children(fresh.then(|| suggestions(theme)))
+                .children(turns)
+                .children(pending_answer)
+                .children(status),
+        )
+        .children(note)
+        .child(composer)
+}
+
+fn view(overlay: &Overlay, _: &mut Cx<Overlay>) -> El {
+    let hub = &overlay.hub;
+    let (theme, opacity, ask, ask_deep, ready) = {
+        let state = hub.state();
+        let config = &state.config;
+        (
+            themes::find(&config.overlay.theme),
+            config.overlay.opacity(),
+            hotkeys::keycaps(&config.hotkeys.ask),
+            hotkeys::keycaps(&config.hotkeys.ask_deep),
+            config.fast_model.is_some() || config.deep_model.is_some(),
+        )
+    };
+    let k = theme.kit();
+    let k = &*k;
+    let tier = match &overlay.status {
+        Status::Capturing(tier) => Some(*tier),
+        Status::Session(session) => Some(session.tier),
+        Status::Idle | Status::Failed(_) => None,
+    };
+    let body = match &overlay.status {
+        Status::Idle => col()
+            .key("hint")
+            .w_full()
+            .gap(10.0)
+            .transition(ui::rise())
+            .child(label("Ask about what's on your screen", BODY, theme.text()))
+            .child(key_hint(k, theme, "ask", &ask, "Quick answer"))
+            .child(key_hint(k, theme, "ask-deep", &ask_deep, "Deeper answer"))
+            .children((!ready).then(|| {
+                label(
+                    "First add a provider key in Cue's settings.",
+                    SMALL,
+                    k.c.warning.fg,
+                )
+                .key("not-ready")
+            })),
+        Status::Capturing(_) => waiting(k, theme, "capturing", "Looking at your game…"),
+        Status::Failed(message) => col()
+            .key("failed")
+            .w_full()
+            .gap(8.0)
+            .transition(ui::rise())
+            .child(
+                row()
+                    .key("problem")
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
                     .child(
-                        img(session.thumbnail.clone())
-                            .w(px(96.))
-                            .h(px(54.))
-                            .object_fit(ObjectFit::Cover)
-                            .rounded_md(),
+                        el().key("icon")
+                            .size(16.0, 18.0)
+                            .center()
+                            .child(icon(&glyphs::WARNING, 16.0).color(theme.error())),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(div().text_sm().truncate().child(title))
-                            .child(div().text_xs().text_color(rgb(theme.muted)).child(format!(
-                                "{}×{} · {} KB",
-                                capture.frame.width,
-                                capture.frame.height,
-                                capture.frame.jpeg.len().div_ceil(1024)
-                            )))
-                            .child(
-                                div()
-                                    .id("game-notes")
-                                    .text_xs()
-                                    .text_color(rgb(theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.underline())
-                                    .child(notes_label)
-                                    .on_click(move |_, _, cx| {
-                                        game_editor::edit_window(&app, &window_title, cx)
-                                    }),
-                            ),
+                        text(message.clone())
+                            .font(BODY)
+                            .color(theme.text())
+                            .wrap()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
                     ),
             )
-            .child(
-                div()
-                    .id("conversation")
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .max_h(px(330.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(turns)
-                    .children(pending),
+            .child(key_hint(k, theme, "retry", &ask, "to try again")),
+        Status::Session(session) => session_view(session, overlay, theme, k, &ask),
+    };
+
+    // The header is the drag handle; its buttons sit beside the handle, so a press on one
+    // isn't the start of a drag.
+    let handle = row()
+        .key("drag-handle")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(26.0)
+        .gap(8.0)
+        .items_center()
+        .cursor(Cursor::Grab)
+        .window_drag()
+        .child(text("Cue").font(TITLE).color(theme.text()))
+        .children(tier.map(|tier| {
+            el().key("tier").transition(ui::rise()).child(
+                Badge::new(match tier {
+                    Tier::Fast => "Fast",
+                    Tier::Deep => "Deep",
+                })
+                .variant(BadgeVariant::Accent)
+                .build(k),
             )
-            .children(session.note.as_ref().map(|note| {
-                match note {
-                    Note::Info(text) => div()
-                        .text_xs()
-                        .text_color(rgb(theme.muted))
-                        .child(text.clone()),
-                    Note::Error(text) => div()
-                        .text_xs()
-                        .text_color(rgb(theme.error))
-                        .child(text.clone()),
-                }
-            }))
-            .child(Input::new(&self.input))
+        }));
+    // Only while the panel takes clicks; otherwise they'd be buttons that can't be pressed.
+    let buttons = (!overlay.click_through).then(|| {
+        row()
+            .key("header-buttons")
+            .gap(2.0)
+            .child(
+                IconButton::new(&ui::SLIDERS)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Open Cue's settings")
+                    .on_press(|overlay: &mut Overlay| overlay.hub.settings().open())
+                    .build(k),
+            )
+            .child(
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Hide (Esc)")
+                    .on_press(Overlay::dismiss)
+                    .build(k),
+            )
+    });
+    let header = row()
+        .key("header")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(handle)
+        .children(buttons);
+
+    // The window is transparent; only this rounded panel is drawn.
+    let panel = col()
+        .key(PANEL_KEY)
+        .hit()
+        .w_full()
+        .gap(12.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(theme.background(opacity))
+        .border(1.0, theme.border())
+        .shadow(8.0, 24.0, rune::Color::BLACK.alpha(0.35))
+        .on_screen_layout(|overlay: &mut Overlay, [x, y, _, _]| {
+            // The panel sits one padding inside the window.
+            overlay.moved_to(x - PADDING, y - PADDING)
+        })
+        .child(header)
+        .child(body);
+
+    col()
+        .key("overlay")
+        .w_full()
+        .padding(PADDING)
+        .on_key_preview(|overlay: &mut Overlay, event: &KeyEvent, tx: &mut Tx| {
+            on_key(overlay, event, tx)
+        })
+        .child(panel)
+}
+
+/// Room around the panel for its shadow.
+const PADDING: f32 = 8.0;
+
+/// Esc hides the overlay, whether or not the question box has the keyboard.
+fn on_key(overlay: &mut Overlay, event: &KeyEvent, _: &mut Tx) -> bool {
+    if event.key != Key::Escape {
+        return false;
+    }
+    overlay.dismiss();
+    true
+}
+
+/// Says in the log whether the platform could show the overlay: without it Cue has nothing
+/// to answer in, and the reason is what a bug report needs.
+fn on_availability(overlay: &mut Overlay, availability: Availability, _: &mut Tx) {
+    let handle = overlay.hub.overlay();
+    match availability {
+        Availability::Available => tracing::info!(
+            surface = handle.surface_description().as_deref().unwrap_or("unknown"),
+            "the overlay is ready"
+        ),
+        Availability::Unavailable => tracing::error!(
+            reason = handle.failure().as_deref().unwrap_or("unknown"),
+            "the overlay can't be shown"
+        ),
+        Availability::Unknown => {}
     }
 }
 
-impl Render for Overlay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = &cx.global::<AppState>().config;
-        let theme = themes::find(&config.overlay.theme);
-        let opacity = config.overlay.opacity();
-        let (ask, ask_deep) = (
-            hotkeys::pretty(&config.hotkeys.ask),
-            hotkeys::pretty(&config.hotkeys.ask_deep),
-        );
-        let tier = match &self.status {
-            Status::Capturing(tier) => Some(*tier),
-            Status::Session(session) => Some(session.tier),
-            Status::Idle | Status::Failed(_) => None,
-        };
-        let header_hint = match tier {
-            Some(Tier::Fast) => "fast · esc to hide",
-            Some(Tier::Deep) => "deep · esc to hide",
-            None => "",
-        };
-        let body = match &self.status {
-            Status::Idle => div()
-                .text_sm()
-                .child(format!(
-                    "Press {ask} to ask about what's on screen, or {ask_deep} for a deeper answer."
-                ))
-                .into_any_element(),
-            Status::Capturing(_) => div()
-                .text_sm()
-                .text_color(rgb(theme.muted))
-                .child("Capturing…")
-                .into_any_element(),
-            Status::Failed(message) => div()
-                .text_sm()
-                .text_color(rgb(theme.error))
-                .child(message.clone())
-                .into_any_element(),
-            Status::Session(session) => self.render_session(session, theme, cx).into_any_element(),
-        };
+fn on_focus(overlay: &mut Overlay, focused: bool, _: &mut Tx) {
+    overlay.has_keyboard = focused;
+    if !focused {
+        overlay.leave();
+    }
+}
 
-        // The window is transparent; only this rounded panel is drawn.
-        div()
-            .size_full()
-            .p_2()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    this.dismiss(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(theme.background(opacity))
-                    .border_1()
-                    .border_color(theme.border())
-                    .shadow_lg()
-                    .text_color(rgb(theme.text))
-                    .child(
-                        // The header is the drag handle.
-                        div()
-                            .id("drag-handle")
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .cursor_grab()
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                platform::start_drag(window)
-                            })
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Cue"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme.muted))
-                                    .child(header_hint),
-                            ),
-                    )
-                    .child(body),
-            )
+/// The overlay as Rune should make it: where the player last left it, or in the top-right
+/// corner of the primary display, above the game and without taking its focus. While idle it
+/// lets clicks through to the game.
+pub fn configure(hub: &Hub) -> ConfiguredOverlay<Overlay> {
+    let saved = hub.state().config.overlay.position;
+    OverlaySpec {
+        name: "Cue",
+        size: SIZE,
+        edge: ScreenEdge::Top,
+        margin: MARGIN,
+        align: Align::End,
+        inset: MARGIN,
+        interactive: true,
+        view,
+    }
+    .options(OverlayOptions {
+        placement: saved.map(placement_at),
+        // The overlay takes the keyboard when asked to, never by just being shown.
+        keys: KeyPolicy::OnDemand,
+        input: OverlayInput::None,
+        ..OverlayOptions::default()
+    })
+    .on_key(on_key)
+    .on_focus(on_focus)
+    .on_availability(on_availability)
+}
+
+fn placement_at(position: OverlayPosition) -> OverlayPlacement {
+    OverlayPlacement::Rect {
+        x: position.x,
+        y: position.y,
+        width: SIZE.0,
+        height: SIZE.1,
+    }
+}
+
+/// Puts the overlay back in its default corner if the saved position is on a display that
+/// has been unplugged since. Call it on the UI thread once the app is running.
+pub fn keep_on_screen(hub: &Hub) {
+    let Some(position) = hub.state().config.overlay.position else {
+        return;
+    };
+    let displays = rune::displays();
+    let on_a_display = displays.iter().any(|display| {
+        // Saved positions are in points; a display reports desktop pixels.
+        let scale = display.scale.max(0.1) as f32;
+        let left = display.position.0 as f32 / scale;
+        let top = display.position.1 as f32 / scale;
+        let (width, height) = (display.size.0 as f32 / scale, display.size.1 as f32 / scale);
+        (left..left + width).contains(&position.x) && (top..top + height).contains(&position.y)
+    });
+    if !displays.is_empty() && !on_a_display {
+        tracing::info!("the overlay's saved position is off screen; using the default corner");
+        hub.overlay().set_placement(None);
     }
 }
 
@@ -739,7 +1145,7 @@ struct Question<'a> {
 fn request_answer(
     question: Question<'_>,
     cancel: &AtomicBool,
-    updates: &mpsc::UnboundedSender<Update>,
+    updates: &dyn Fn(Update),
 ) -> Result<Completion, String> {
     let Question {
         account,
@@ -761,7 +1167,7 @@ fn request_answer(
             (None, _) => Search::Off,
         },
     };
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     tracing::info!(
         provider,
         model,
@@ -816,110 +1222,158 @@ fn stream_answer(
     options: Options<'_>,
     conversation: &Conversation,
     cancel: &AtomicBool,
-    updates: &mpsc::UnboundedSender<Update>,
+    updates: &dyn Fn(Update),
 ) -> Result<Completion, ProviderError> {
     client.stream(model, options, conversation, &mut |event| {
-        let update = match event {
+        if cancel.load(Ordering::Relaxed) {
+            return ControlFlow::Break(());
+        }
+        updates(match event {
             Event::Text(piece) => Update::Text(piece.to_owned()),
             Event::Searching(query) => Update::Searching(query.map(str::to_owned)),
-        };
-        if cancel.load(Ordering::Relaxed) || updates.unbounded_send(update).is_err() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        });
+        ControlFlow::Continue(())
     })
 }
 
-/// Updates the overlay from a task started with `spawn_in` on the overlay's window.
-///
-/// Not `WeakEntity::update_in`: that passes whichever window last rendered the overlay,
-/// and the settings window renders the overlay's state too. The overlay would then show,
-/// focus and change click-through on the settings window instead of itself.
-fn update_in_overlay<R>(
-    this: &WeakEntity<Overlay>,
-    cx: &mut AsyncWindowContext,
-    update: impl FnOnce(&mut Overlay, &mut Window, &mut Context<Overlay>) -> R,
-) -> Result<R> {
-    cx.update(|window, cx| this.update(cx, |overlay, cx| update(overlay, window, cx)))?
-}
+/// A stand-in for the overlay as an ordinary hidden window, filled with a sample
+/// conversation. Rune's headless tools can't draw overlays, so this is how the panel gets
+/// snapshotted: `cue --window overlay-preview --snap overlay.png [--scene idle]`.
+#[cfg(debug_assertions)]
+pub mod preview {
+    use cue_core::{Capture, Conversation, EncodedFrame, Role, Tier};
+    use rune::{AppSpec, Cx, El, Pixels, WindowOptions, WindowSpec, el};
 
-/// A handle to the overlay window and its view.
-#[derive(Clone)]
-pub struct OverlayHandle {
-    window: AnyWindowHandle,
-    view: Entity<Overlay>,
-}
+    use super::{Note, Overlay, Pending, SIZE, Session, Status, THUMBNAIL};
+    use crate::app_state::{AppState, Hub};
 
-impl OverlayHandle {
-    pub fn update<C: AppContext, R>(
-        &self,
-        cx: &mut C,
-        update: impl FnOnce(&mut Overlay, &mut Window, &mut Context<Overlay>) -> R,
-    ) -> Result<R> {
-        let view = self.view.clone();
-        self.window.update(cx, |_, window, cx| {
-            view.update(cx, |overlay, cx| update(overlay, window, cx))
+    pub const WINDOW_KEY: &str = "overlay-preview";
+
+    const ANSWER: &str = "The **Tree Sentinel** hits hard this early. Two ways through:\n\n\
+        1. Come back later: grab the grace at the *Church of Elleh* first.\n\
+        2. Fight on horseback and stay behind its shield arm.\n\n\
+        Its halberd sweep reaches further than it looks, so dodge `into` it rather than away.";
+
+    fn sample(hub: Hub) -> Overlay {
+        let capture = Capture {
+            app_name: "eldenring".into(),
+            title: "ELDEN RING".into(),
+            source_width: 2560,
+            source_height: 1440,
+            frame: EncodedFrame {
+                width: 1920,
+                height: 1080,
+                jpeg: vec![0; 412 * 1024],
+            },
+        };
+        let mut conversation = Conversation::about(&capture, None);
+        conversation.push(Role::User, "How do I beat this guy on the horse?");
+        conversation.push(Role::Assistant, ANSWER);
+        conversation.push(Role::User, "Where is that church?");
+
+        // A plain gradient where the capture's thumbnail goes.
+        let (width, height) = (THUMBNAIL.0 as u32 * 2, THUMBNAIL.1 as u32 * 2);
+        let rgba = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let shade = |value: u32, of: u32| (60 + value * 120 / of) as u8;
+                [shade(x, width), shade(y, height), 110, 255]
+            })
+            .collect();
+
+        let mut overlay = Overlay::new(hub);
+        overlay.click_through = false;
+        overlay.status = Status::Session(Box::new(Session {
+            id: 1,
+            tier: Tier::Fast,
+            capture,
+            thumbnail: Some(Pixels::from_rgba(width, height, rgba)),
+            conversation,
+            pending: Some(Pending {
+                request: 1,
+                text: "Just north of where you start: follow the road past the".into(),
+                searching: None,
+                cancel: Default::default(),
+            }),
+            note: Some(Note::Info(
+                "claude-haiku-5-5 · Anthropic (Claude) · 1840 in / 96 out tokens".into(),
+            )),
+        }));
+        overlay
+    }
+
+    /// Not connected to the real windows, and with default settings rather than the
+    /// user's, so snapshots come out the same on every machine.
+    fn detached() -> Overlay {
+        sample(Hub::new(AppState::in_memory()))
+    }
+
+    /// The overlay's own view over a mid-grey backdrop, standing in for the game.
+    fn view(overlay: &Overlay, cx: &mut Cx<Overlay>) -> El {
+        el().key("backdrop")
+            .w_full()
+            .h_full()
+            .fill(crate::themes::rgb(0x5a6068))
+            .child(super::view(overlay, cx))
+    }
+
+    pub fn window() -> WindowSpec<Overlay> {
+        let spec = AppSpec {
+            scenes: &[
+                ("idle", |overlay: &mut Overlay| {
+                    overlay.click_through = true;
+                    overlay.status = Status::Idle
+                }),
+                ("capturing", |overlay: &mut Overlay| {
+                    overlay.click_through = true;
+                    overlay.status = Status::Capturing(Tier::Deep)
+                }),
+                ("failed", |overlay: &mut Overlay| {
+                    overlay.status = Status::Failed(
+                        "Cue needs the Screen Recording permission to see the game.".into(),
+                    )
+                }),
+                ("searching", |overlay: &mut Overlay| {
+                    if let Status::Session(session) = &mut overlay.status {
+                        session.note = None;
+                        session.pending = Some(Pending {
+                            request: 1,
+                            text: String::new(),
+                            searching: Some("church of elleh location".into()),
+                            cancel: Default::default(),
+                        });
+                    }
+                }),
+                ("fresh", |overlay: &mut Overlay| {
+                    if let Status::Session(session) = &mut overlay.status {
+                        session.conversation.turns.clear();
+                        session.pending = None;
+                        session.note = None;
+                    }
+                }),
+                ("left", |overlay: &mut Overlay| {
+                    overlay.click_through = true;
+                    overlay.left_on_screen = true;
+                    if let Status::Session(session) = &mut overlay.status {
+                        session.pending = None;
+                    }
+                }),
+                ("error", |overlay: &mut Overlay| {
+                    if let Status::Session(session) = &mut overlay.status {
+                        session.pending = None;
+                        session.note = Some(Note::Error(
+                            "Anthropic (Claude): the key was rejected. Check this key, or \
+                             pick a model from another key in Cue's settings."
+                                .into(),
+                        ));
+                    }
+                }),
+            ],
+            ..AppSpec::new("Overlay preview", SIZE, detached, view)
+        };
+        WindowSpec::new(WINDOW_KEY, spec).options(WindowOptions {
+            visible: false,
+            ..WindowOptions::default()
         })
     }
-
-    pub fn read<'a>(&self, cx: &'a App) -> &'a Overlay {
-        self.view.read(cx)
-    }
-}
-
-/// Opens the overlay where the player last left it, or in the top-right corner of the
-/// primary display, without taking focus away from the game. While idle it lets clicks
-/// through to the game.
-pub fn open(cx: &mut App) -> Result<OverlayHandle> {
-    let saved = cx
-        .global::<AppState>()
-        .config
-        .overlay
-        .position
-        .map(|position| point(px(position.x), px(position.y)))
-        // A display may have been unplugged since.
-        .filter(|origin| {
-            cx.displays()
-                .iter()
-                .any(|display| display.bounds().contains(origin))
-        });
-    let origin = saved.unwrap_or_else(|| {
-        let screen = cx
-            .primary_display()
-            .map(|display| display.visible_bounds())
-            .unwrap_or_else(|| Bounds::new(Point::default(), size(px(1280.), px(800.))));
-        point(screen.right() - SIZE.width - MARGIN, screen.top() + MARGIN)
-    });
-
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, SIZE))),
-        titlebar: None,
-        focus: false,
-        kind: WindowKind::PopUp,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
-    };
-    let (window, view) = gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Overlay::new(window, cx))
-    })?;
-    window.update(cx, |_, window, cx| {
-        if let Err(err) = platform::make_frameless(window, cx) {
-            tracing::warn!("couldn't remove the overlay frame: {err:#}");
-        }
-        // gpui-kit's Root paints the theme background; the overlay draws its own panel.
-        Root::update(window, cx, |root, _, _| {
-            root.style().background = Some(transparent_black().into());
-        });
-        // Not available everywhere (Linux, for now); the overlay then just takes clicks.
-        if let Err(err) = view.update(cx, |overlay, cx| {
-            overlay.set_click_through(true, window, cx)
-        }) {
-            tracing::warn!("click-through isn't available: {err:#}");
-            view.update(cx, |overlay, _| overlay.click_through = false);
-        }
-    })?;
-    Ok(OverlayHandle { window, view })
 }

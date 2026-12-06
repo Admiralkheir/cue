@@ -44,7 +44,7 @@ body:
     attributes:
       label: Log file
       description: |
-        Settings → Troubleshooting → Open log folder, then drag the newest `cue.*.log` here.
+        Settings → About → Logs → Open folder, then drag the newest `cue.*.log` here.
         Logs live in `~/Library/Logs/Cue` (macOS), `%LOCALAPPDATA%\Cue\logs` (Windows) or
         `~/.local/state/cue` (Linux). They never contain API keys, screenshots, questions,
         answers or window titles, but glance over them before sharing.

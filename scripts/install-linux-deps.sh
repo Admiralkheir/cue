@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# System libraries Cue needs to build on Debian or Ubuntu: GPUI (X11, Wayland, fonts,
+# System libraries Cue needs to build on Debian or Ubuntu: Rune (X11, Wayland, fonts,
 # Vulkan) and xcap's screen capture (XCB, PipeWire, D-Bus).
 set -euo pipefail
 

@@ -1,17 +1,21 @@
-//! The overlay's built-in color themes. All of them are dark, because the question box
-//! and code blocks use the app's dark component theme.
+//! The overlay's built-in color themes. All of them are dark, because games mostly are.
 
-use gpui_kit::{Hsla, Rgba, rgb, rgba};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use rune::Color;
+use rune_kit::{Kit, PaletteSeed};
 
 pub struct OverlayTheme {
     pub id: &'static str,
     pub name: &'static str,
     /// Panel background; the opacity setting is applied on top.
     background: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub accent: u32,
-    pub error: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    error: u32,
 }
 
 pub const THEMES: [OverlayTheme; 6] = [
@@ -79,20 +83,77 @@ pub fn find(id: &str) -> &'static OverlayTheme {
         .unwrap_or(&THEMES[0])
 }
 
+/// An opaque color from `0xRRGGBB`, as written in CSS.
+pub fn rgb(hex: u32) -> Color {
+    let channel = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xff) as f32 / 255.0);
+    Color {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a: 1.0,
+    }
+}
+
 impl OverlayTheme {
-    pub fn background(&self, opacity: f32) -> Rgba {
-        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-        rgba(self.background << 8 | alpha)
+    pub fn background(&self, opacity: f32) -> Color {
+        rgb(self.background).alpha(opacity.clamp(0.0, 1.0))
     }
 
     /// A solid swatch of the background, for the theme picker.
-    pub fn swatch(&self) -> Hsla {
-        rgb(self.background).into()
+    pub fn swatch(&self) -> Color {
+        rgb(self.background)
     }
 
-    pub fn border(&self) -> Rgba {
-        rgba(self.text << 8 | 0x26)
+    pub fn border(&self) -> Color {
+        rgb(self.text).alpha(0.15)
     }
+
+    pub fn text(&self) -> Color {
+        rgb(self.text)
+    }
+
+    pub fn muted(&self) -> Color {
+        rgb(self.muted)
+    }
+
+    pub fn accent(&self) -> Color {
+        rgb(self.accent)
+    }
+
+    pub fn error(&self) -> Color {
+        rgb(self.error)
+    }
+
+    /// The component tokens for this theme: the question box, links and Markdown follow it.
+    ///
+    /// Deriving them takes a while, and a view runs on every change, so each theme's are
+    /// made once per thread.
+    pub fn kit(&'static self) -> Rc<Kit> {
+        thread_local! {
+            static KITS: RefCell<HashMap<&'static str, Rc<Kit>>> = RefCell::default();
+        }
+        KITS.with_borrow_mut(|kits| {
+            kits.entry(self.id)
+                .or_insert_with(|| {
+                    let mut kit = Kit::from_palette(PaletteSeed {
+                        bg: rgb(self.background),
+                        fg: rgb(self.text),
+                        accent: rgb(self.accent),
+                    });
+                    kit.c.text_muted = rgb(self.muted);
+                    Rc::new(kit)
+                })
+                .clone()
+        })
+    }
+}
+
+/// The settings and profile windows' tokens: one neutral dark look, whatever the overlay's.
+pub fn window_kit() -> Rc<Kit> {
+    thread_local! {
+        static KIT: Rc<Kit> = Rc::new(Kit::neutral(true));
+    }
+    KIT.with(Rc::clone)
 }
 
 #[cfg(test)]
@@ -108,7 +169,15 @@ mod tests {
     #[test]
     fn opacity_becomes_the_background_alpha() {
         let theme = find("midnight");
-        assert_eq!(theme.background(1.0), rgba(0x101218ff));
-        assert_eq!(theme.background(0.5), rgba(0x10121880));
+        assert_eq!(theme.background(1.0), rgb(0x101218));
+        assert_eq!(theme.background(0.5).a, 0.5);
+        assert_eq!(theme.background(0.5).alpha(1.0), rgb(0x101218));
+    }
+
+    #[test]
+    fn hex_colors_are_decoded_from_srgb() {
+        assert_eq!(rgb(0xffffff), Color::WHITE);
+        assert_eq!(rgb(0x000000), Color::BLACK);
+        assert_eq!(Some(rgb(0x8ab4f8)), rune::color::hex("#8ab4f8"));
     }
 }

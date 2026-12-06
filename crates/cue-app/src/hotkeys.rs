@@ -1,13 +1,11 @@
 //! System-wide shortcuts that fire while the game has focus.
 
-use std::sync::{Arc, Mutex};
-
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow};
 use cue_core::{Hotkeys, Tier};
-use futures::channel::mpsc;
-use global_hotkey::hotkey::HotKey;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use gpui_kit::Global;
+use rune::{AppHandle, Shortcut, ShortcutError, ShortcutId};
+
+use crate::app_state::Hub;
+use crate::settings::Settings;
 
 /// What a shortcut asks the overlay to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,158 +16,171 @@ pub enum Press {
     Show,
 }
 
-/// Owns the registered shortcuts; they stay registered while this lives.
-pub struct HotkeyService {
-    manager: GlobalHotKeyManager,
-    active: Vec<HotKey>,
-    /// What each registered shortcut does, read by the event handler.
-    actions: Arc<Mutex<Vec<(u32, Press)>>>,
+struct Binding {
+    id: ShortcutId,
+    shortcut: Shortcut,
+    press: Press,
 }
 
-impl Global for HotkeyService {}
-
-/// Starts listening and returns a stream with one [`Press`] per key press. Nothing is
-/// bound until [`HotkeyService::bind`]. Must be called on the main thread.
-pub fn start() -> Result<(HotkeyService, mpsc::UnboundedReceiver<Press>)> {
-    let manager = GlobalHotKeyManager::new().context("couldn't start the hotkey listener")?;
-    let actions: Arc<Mutex<Vec<(u32, Press)>>> = Arc::default();
-    let (presses, receiver) = mpsc::unbounded();
-
-    let handler_actions = actions.clone();
-    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.state() != HotKeyState::Pressed {
-            return;
-        }
-        let actions = handler_actions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(&(_, press)) = actions.iter().find(|(id, _)| *id == event.id()) {
-            // Fails only once the app is shutting down and the receiver is gone.
-            let _ = presses.unbounded_send(press);
-        }
-    }));
-
-    let service = HotkeyService {
-        manager,
-        active: Vec::new(),
-        actions,
-    };
-    Ok((service, receiver))
+/// Owns the registered shortcuts; they stay registered while the app runs.
+pub struct HotkeyService {
+    hub: Hub,
+    active: Vec<Binding>,
 }
 
 impl HotkeyService {
-    /// Swaps in the shortcuts from `config`. If they can't all be registered, the
-    /// previous ones stay in place.
-    pub fn bind(&mut self, config: &Hotkeys) -> Result<()> {
-        let mut wanted = vec![
-            (parse(&config.ask)?, &config.ask, Press::Ask(Tier::Fast)),
-            (
-                parse(&config.ask_deep)?,
-                &config.ask_deep,
-                Press::Ask(Tier::Deep),
-            ),
-        ];
-        // The show shortcut is optional; leaving it empty turns it off.
-        if !config.show.trim().is_empty() {
-            wanted.push((parse(&config.show)?, &config.show, Press::Show));
+    /// Nothing is bound until [`Self::bind`]. Shortcuts can only be registered once the app
+    /// is running, from its own thread.
+    pub fn new(hub: Hub) -> Self {
+        Self {
+            hub,
+            active: Vec::new(),
         }
-        for (i, (hotkey, text, _)) in wanted.iter().enumerate() {
-            if wanted[..i].iter().any(|(other, ..)| other == hotkey) {
-                bail!(
-                    "{} is used for two shortcuts; each needs its own",
-                    pretty(text)
-                );
+    }
+
+    /// Swaps in the shortcuts from `config`, each on its own: one that another app holds
+    /// doesn't cost the player the others. Returns the ones that couldn't be registered,
+    /// with why.
+    pub fn bind(&mut self, config: &Hotkeys) -> Vec<(Press, String)> {
+        let app = self.hub.settings().clone();
+        for binding in self.active.drain(..) {
+            let _ = app.unregister_shortcut(binding.id);
+        }
+        let mut failed = Vec::new();
+        for (press, text) in presses(config) {
+            // The show shortcut is optional; leaving it empty turns it off.
+            if press == Press::Show && text.trim().is_empty() {
+                continue;
+            }
+            let bound = parse(text).and_then(|shortcut| {
+                self.rebind(press, Some(&shortcut))
+                    .map_err(|err| anyhow!(describe(&err, &app, &shortcut)))
+            });
+            if let Err(err) = bound {
+                failed.push((press, format!("{err:#}")));
             }
         }
+        failed
+    }
 
-        let _ = self.manager.unregister_all(&self.active);
-        let mut registered = Vec::new();
-        for (hotkey, text, _) in &wanted {
-            if let Err(err) = self.manager.register(*hotkey) {
-                let _ = self.manager.unregister_all(&registered);
-                let _ = self.manager.register_all(&self.active);
-                return Err(err).with_context(|| {
-                    format!(
-                        "couldn't register {}; another app may be using it",
-                        pretty(text)
-                    )
-                });
-            }
-            registered.push(*hotkey);
-        }
-
-        self.active = registered;
-        *self
-            .actions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = wanted
+    /// Gives `press` another shortcut, or none. The new one is registered before the old one
+    /// is let go, so a refusal leaves the old one working.
+    pub fn rebind(
+        &mut self,
+        press: Press,
+        shortcut: Option<&Shortcut>,
+    ) -> Result<(), ShortcutError> {
+        let app = self.hub.settings().clone();
+        let current = self
+            .active
             .iter()
-            .map(|(hotkey, _, press)| (hotkey.id(), *press))
-            .collect();
+            .position(|binding| binding.press == press);
+        if let Some(shortcut) = shortcut {
+            if current.is_some_and(|index| &self.active[index].shortcut == shortcut) {
+                return Ok(());
+            }
+            // Cue itself is the other app here, and the system wouldn't say so.
+            if self
+                .active
+                .iter()
+                .any(|binding| &binding.shortcut == shortcut)
+            {
+                return Err(ShortcutError::Conflict);
+            }
+            let binding = self.register(&app, shortcut.clone(), press)?;
+            self.active.push(binding);
+        }
+        if let Some(index) = current {
+            let _ = app.unregister_shortcut(self.active.remove(index).id);
+        }
         Ok(())
+    }
+
+    fn register(
+        &self,
+        app: &AppHandle<Settings>,
+        shortcut: Shortcut,
+        press: Press,
+    ) -> Result<Binding, ShortcutError> {
+        let hub = self.hub.clone();
+        let id = app.register_shortcut(shortcut.clone(), move |_, _| {
+            hub.overlay()
+                .update(move |overlay, tx| overlay.press(press, tx));
+        })?;
+        Ok(Binding {
+            id,
+            shortcut,
+            press,
+        })
     }
 }
 
-fn parse(text: &str) -> Result<HotKey> {
-    text.parse()
-        .with_context(|| format!("{text:?} isn't a valid shortcut"))
+/// Each thing a shortcut can do, with the shortcut `config` gives it.
+pub fn presses(config: &Hotkeys) -> [(Press, &str); 3] {
+    [
+        (Press::Ask(Tier::Fast), &config.ask),
+        (Press::Ask(Tier::Deep), &config.ask_deep),
+        (Press::Show, &config.show),
+    ]
 }
 
-/// A shortcut as people read it on this platform: `⌘⇧Space` on macOS,
-/// `Ctrl+Shift+Space` elsewhere.
-pub fn pretty(text: &str) -> String {
-    let parts = text.split('+').map(str::trim).map(|part| {
-        let lower = part.to_ascii_lowercase();
-        let symbol = match lower.as_str() {
-            "cmdorctrl" | "commandorcontrol" | "cmdorcontrol" | "commandorctrl" => {
-                if cfg!(target_os = "macos") {
-                    "⌘"
-                } else {
-                    "Ctrl"
-                }
-            }
-            "cmd" | "command" | "super" => {
-                if cfg!(target_os = "macos") {
-                    "⌘"
-                } else {
-                    "Win"
-                }
-            }
-            "ctrl" | "control" => {
-                if cfg!(target_os = "macos") {
-                    "⌃"
-                } else {
-                    "Ctrl"
-                }
-            }
-            "alt" | "option" => {
-                if cfg!(target_os = "macos") {
-                    "⌥"
-                } else {
-                    "Alt"
-                }
-            }
-            "shift" => {
-                if cfg!(target_os = "macos") {
-                    "⇧"
-                } else {
-                    "Shift"
-                }
-            }
-            "enter" | "return" => {
-                if cfg!(target_os = "macos") {
-                    "↩"
-                } else {
-                    "Enter"
-                }
-            }
-            _ => part,
-        };
-        symbol.to_owned()
-    });
-    let separator = if cfg!(target_os = "macos") { "" } else { "+" };
-    parts.collect::<Vec<_>>().join(separator)
+fn describe(err: &ShortcutError, app: &AppHandle<Settings>, shortcut: &Shortcut) -> String {
+    let shown = chord(shortcut);
+    match err {
+        ShortcutError::Conflict => match app.shortcut_owner(shortcut) {
+            Some(owner) => format!("{shown} is in use by {owner}"),
+            None => format!("{shown} is already in use"),
+        },
+        err => format!("{shown} couldn't be registered: {err}"),
+    }
 }
+
+/// Reads a shortcut as Cue's config writes it: Rune's own spelling (`ctrl+shift+space`), or
+/// the `CmdOrCtrl+Shift+Space` of configs written before Cue recorded shortcuts.
+pub fn parse(text: &str) -> Result<Shortcut> {
+    let translated = text
+        .split('+')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            // Rune calls the platform's main modifier `mod`.
+            "cmdorctrl" | "commandorcontrol" | "cmdorcontrol" | "commandorctrl" => "mod".to_owned(),
+            _ => part.trim().to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    let shortcut: Shortcut = translated
+        .parse()
+        .map_err(|_| anyhow!("{text:?} isn't a valid shortcut"))?;
+    // A bare Space or Shift+A would take that key away from typing in every app.
+    shortcut
+        .require_modifier()
+        .map_err(|_| anyhow!("{text:?} needs Ctrl, Alt or Cmd, or to be an F key"))?;
+    Ok(shortcut)
+}
+
+/// The keys of a shortcut from the config, as their keycaps read on this platform: `⇧`, `⌘`
+/// and `Space` on macOS; `Ctrl`, `Shift` and `Space` elsewhere. Empty for no shortcut.
+pub fn keycaps(text: &str) -> Vec<String> {
+    match parse(text) {
+        Ok(shortcut) => shortcut.keycaps(),
+        // Shown as written, so a broken config still says what it holds.
+        Err(_) => text
+            .split('+')
+            .map(|part| part.trim().to_owned())
+            .filter(|part| !part.is_empty())
+            .collect(),
+    }
+}
+
+/// A shortcut in a sentence: `⇧⌘Space` on macOS, `Ctrl+Shift+Space` elsewhere.
+pub fn pretty(text: &str) -> String {
+    keycaps(text).join(SEPARATOR)
+}
+
+fn chord(shortcut: &Shortcut) -> String {
+    shortcut.keycaps().join(SEPARATOR)
+}
+
+const SEPARATOR: &str = if cfg!(target_os = "macos") { "" } else { "+" };
 
 #[cfg(test)]
 mod tests {
@@ -179,10 +190,46 @@ mod tests {
     fn pretty_prints_for_the_platform() {
         let shown = pretty("CmdOrCtrl+Shift+Space");
         if cfg!(target_os = "macos") {
-            assert_eq!(shown, "⌘⇧Space");
-            assert_eq!(pretty("CmdOrCtrl+Shift+Enter"), "⌘⇧↩");
+            assert_eq!(shown, "⇧⌘Space");
+            assert_eq!(pretty("CmdOrCtrl+Shift+Enter"), "⇧⌘↩");
         } else {
             assert_eq!(shown, "Ctrl+Shift+Space");
         }
+        // What a recorded shortcut is saved as reads the same.
+        let saved = parse("CmdOrCtrl+Shift+Space").unwrap().to_string();
+        assert_eq!(pretty(&saved), shown);
+        assert_eq!(pretty(""), "");
+    }
+
+    #[test]
+    fn a_broken_shortcut_is_shown_as_written() {
+        assert_eq!(keycaps("Shift + Nope"), ["Shift", "Nope"]);
+        assert!(keycaps("").is_empty());
+    }
+
+    #[test]
+    fn the_default_shortcuts_parse() {
+        let defaults = Hotkeys::default();
+        for text in [&defaults.ask, &defaults.ask_deep, &defaults.show] {
+            parse(text).unwrap_or_else(|err| panic!("{text}: {err:#}"));
+        }
+        // Rune writes a shortcut back with its modifiers in a fixed order.
+        let expected = if cfg!(target_os = "macos") {
+            "shift+super+space"
+        } else {
+            "ctrl+shift+space"
+        };
+        assert_eq!(
+            parse("CmdOrCtrl+Shift+Space").unwrap().to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn shortcuts_that_would_block_typing_are_refused() {
+        assert!(parse("Space").is_err());
+        assert!(parse("Shift+A").is_err());
+        assert!(parse("F8").is_ok());
+        assert!(parse("not a key").is_err());
     }
 }

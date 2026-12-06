@@ -1,5 +1,5 @@
-//! Embeds the app icon and version info in `cue.exe` on Windows. GPUI loads icon resource
-//! 1 for every window, so this also sets the title bar, taskbar and Alt+Tab icon.
+//! Embeds the app icon and version info in `cue.exe` on Windows. `main` has every window
+//! load icon resource 1, so this also sets the title bar, taskbar and Alt+Tab icon.
 
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/cue.ico");

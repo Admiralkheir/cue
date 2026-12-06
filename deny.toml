@@ -6,8 +6,7 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msv
 
 [advisories]
 # Vulnerabilities always fail. "Unmaintained" notices only fail for crates Cue depends on
-# directly; as of October 2026 GPUI and gpui-kit pull in instant, paste, rustybuzz and
-# ttf-parser, which have no maintained upgrade yet.
+# directly: Rune's dependency tree is its own to keep current.
 unmaintained = "workspace"
 ignore = []
 
@@ -34,7 +33,7 @@ allow = [
 ]
 
 [bans]
-# GPUI and its platform crates pull in several versions of windows-rs and objc2.
+# Rune and xcap pull in several versions of windows-rs and objc2.
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
@@ -42,3 +41,5 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# Rune has no crates.io releases yet; Cargo.toml pins one commit of it.
+allow-git = ["https://github.com/anomalyco/rune"]

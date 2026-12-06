@@ -13,8 +13,8 @@ use tracing_subscriber::{EnvFilter, fmt};
 const KEEP_FILES: usize = 7;
 
 /// Cue's own messages from `info` up; libraries only from `warn`, so their chatter doesn't
-/// bury them. GPUI warns about every duplicate system font on macOS.
-const DEFAULT_FILTER: &str = "warn,cue=info,cue_core=info,gpui_apple::text_system=error";
+/// bury them.
+const DEFAULT_FILTER: &str = "warn,cue=info,cue_core=info";
 
 /// Sends logs to daily files in [`Config::log_dir`] and, in debug builds, to stderr too.
 /// `CUE_LOG` overrides the filter, e.g. `CUE_LOG=debug`. Returns the log directory if

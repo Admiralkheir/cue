@@ -13,7 +13,7 @@ then open Cue and allow it again.
 **Windows** (10 or 11, x64): unzip and run `cue.exe`. SmartScreen shows "Windows
 protected your PC": click "More info", then "Run anyway".
 
-**Linux** (x86_64, experimental): extract and run `cue/cue`. Hotkeys only work on X11,
-and the overlay can't pass clicks through or hide itself yet.
+**Linux** (x86_64, experimental): extract and run `cue/cue`. The overlay needs X11 or a
+Wayland compositor with layer-shell (so not GNOME).
 
-Logs for bug reports: Settings → Troubleshooting → Open log folder.
+Logs for bug reports: Settings → About → Logs → Open folder.
