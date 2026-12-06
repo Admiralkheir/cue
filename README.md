@@ -35,8 +35,9 @@ the game.
 - [ ] Local models through Ollama
 
 Windows and macOS are both first-class targets; so far Cue has been run on macOS and
-built and tested in CI on Windows. Linux builds are experimental: hotkeys only work on
-X11, and the overlay can't pass clicks through or hide itself yet.
+built and tested in CI on Windows. Linux builds are experimental and haven't been run
+since Cue moved to Rune: the overlay needs X11 or a Wayland compositor with layer-shell
+(so not GNOME), and on Wayland the hotkeys go through the desktop's global shortcuts portal.
 
 ## Download
 
@@ -47,20 +48,22 @@ and Windows ask before the first launch; the release notes say how to get past t
 
 ## Building
 
-Cue is written in Rust on top of [GPUI](https://gpui.rs) (Zed's UI framework) through
-[GPUI Kit](https://gpui-kit.com).
+Cue is written in Rust on top of [Rune](https://github.com/anomalyco/rune), a GPU-rendered
+UI framework, and its `rune-kit` components. Rune has no releases yet, so `Cargo.toml` pins
+one commit of it and `rust-toolchain.toml` pins the Rust version it builds with; rustup
+installs that version on the first build.
 
 ```sh
 cargo run -p cue-app
 ```
 
-On macOS the Xcode Command Line Tools are enough, since Metal shaders are compiled at
-startup. On Linux, `scripts/install-linux-deps.sh` installs the system libraries
+On macOS the Xcode Command Line Tools are enough, since Rune ships its Metal shaders
+precompiled. On Linux, `scripts/install-linux-deps.sh` installs the system libraries
 (Debian/Ubuntu). `scripts/package-macos.sh` builds the universal `Cue.app` locally.
 
 When something goes wrong, Cue writes logs to `~/Library/Logs/Cue` (macOS),
 `%LOCALAPPDATA%\Cue\logs` (Windows) or `~/.local/state/cue` (Linux); Settings →
-Troubleshooting opens the folder.
+About opens the folder.
 
 ## Contributing
 

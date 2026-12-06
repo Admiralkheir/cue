@@ -1,4 +1,5 @@
-//! The settings window: provider keys, model picks for each tier, game profiles, overlay.
+//! The settings window: a sidebar of pages for provider keys, models, game profiles, the
+//! overlay's look, shortcuts and updates.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,42 +9,98 @@ use cue_core::search::SearxNg;
 use cue_core::update::{self, Release};
 use cue_core::{
     Config, Effort, Hotkeys, ModelInfo, OverlaySettings, ProviderAccount, ProviderKind, Tier,
-    WebSearchMode, recommend, secrets,
+    UpdateSettings, WebSearchMode, recommend, secrets,
 };
-use gpui_kit::component::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::select::{Select, SelectEvent};
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::*;
+use rune::{
+    Anim, AppSpec, Color, Cursor, Cx, El, Icon, ScrollSpec, Shortcut, ShortcutError, TextEdit,
+    Transition, Tx, col, el, icon, row, text, tok,
+};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, IconButton, Kit, SegmentedControl, Select,
+    SelectAppearance, SelectOption, SelectState, ShortcutRecorder, ShortcutRecorderState, Slider,
+    Spinner, Switch, TextInput, glyphs, shortcut_error_message,
+};
 
-use crate::app_state::AppState;
-use crate::game_editor;
-use crate::hotkeys::{self, HotkeyService};
-use crate::model_picker::{self, ModelChoice, ModelSelect};
-use crate::overlay::OverlayHandle;
-use crate::themes::{self, THEMES};
+use crate::app_state::{AppState, Hub};
+use crate::hotkeys::{self, HotkeyService, Press};
+use crate::themes::{self, OverlayTheme, THEMES};
+use crate::ui::{self, BODY, HEADING, Notice, SMALL};
 use crate::updates::{self, UpdateStatus};
+use crate::{game_editor, model_picker, overlay};
 
 const BUG_REPORT_URL: &str =
     "https://github.com/Admiralkheir/cue/issues/new?template=bug_report.yml";
 const RELEASES_URL: &str = "https://github.com/Admiralkheir/cue/releases/latest";
-const MUTED: u32 = 0x9aa0a6;
-const ERROR: u32 = 0xf28b82;
-const WARNING: u32 = 0xfdd663;
-const ACCENT: u32 = 0x8ab4f8;
+const MODEL_PLACEHOLDER: &str = "Pick a model";
+/// How long a notice that only confirms something stays up.
+const NOTICE_STAYS: Duration = Duration::from_secs(6);
+
+/// The pages of the window, in the sidebar's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Start,
+    Providers,
+    Models,
+    Games,
+    Overlay,
+    Shortcuts,
+    About,
+}
+
+impl Page {
+    const ALL: [Page; 7] = [
+        Page::Start,
+        Page::Providers,
+        Page::Models,
+        Page::Games,
+        Page::Overlay,
+        Page::Shortcuts,
+        Page::About,
+    ];
+
+    /// Also the page's name in headless snapshots: `--scene providers`.
+    fn key(self) -> &'static str {
+        match self {
+            Page::Start => "start",
+            Page::Providers => "providers",
+            Page::Models => "models",
+            Page::Games => "games",
+            Page::Overlay => "overlay",
+            Page::Shortcuts => "shortcuts",
+            Page::About => "about",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::Start => "Get started",
+            Page::Providers => "Providers",
+            Page::Models => "Models & answers",
+            Page::Games => "Games",
+            Page::Overlay => "Overlay",
+            Page::Shortcuts => "Shortcuts",
+            Page::About => "About",
+        }
+    }
+
+    fn icon(self) -> &'static Icon {
+        match self {
+            Page::Start => &ui::HOME,
+            Page::Providers => &ui::KEY,
+            Page::Models => &glyphs::SPARKLE,
+            Page::Games => &ui::GAMEPAD,
+            Page::Overlay => &ui::PANEL,
+            Page::Shortcuts => &glyphs::KEYBOARD,
+            Page::About => &glyphs::INFO,
+        }
+    }
+}
 
 /// Where an account's model list stands. Loaded lists live in `AppState::models`.
 enum ModelStatus {
     Loading,
     Loaded(usize),
     Failed(String),
-}
-
-enum Message {
-    Info(String),
-    Error(String),
 }
 
 /// Where the check of the SearXNG address stands.
@@ -53,226 +110,284 @@ enum SearxngCheck {
     Failed(String),
 }
 
+/// The three things a shortcut can do, in the order the window lists them.
+const PRESSES: [Press; 3] = [Press::Ask(Tier::Fast), Press::Ask(Tier::Deep), Press::Show];
+
 pub struct Settings {
-    overlay: OverlayHandle,
+    hub: Hub,
+    /// `None` until the app runs: shortcuts can't be registered before that.
+    hotkeys: Option<HotkeyService>,
+    started: bool,
+    page: Page,
     new_kind: ProviderKind,
-    key_input: Entity<InputState>,
+    provider_picker: SelectState,
+    key_input: TextEdit,
+    key_shown: bool,
+    /// The key is on its way into the keychain.
+    adding_key: bool,
+    /// The account whose Remove button is waiting for a second, confirming click.
+    removing: Option<String>,
     model_status: HashMap<String, ModelStatus>,
-    fast_select: ModelSelect,
-    deep_select: ModelSelect,
-    opacity: Entity<SliderState>,
-    ask_input: Entity<InputState>,
-    ask_deep_input: Entity<InputState>,
-    show_input: Entity<InputState>,
-    searxng_input: Entity<InputState>,
+    fast_picker: SelectState,
+    deep_picker: SelectState,
+    /// One recorder per entry of [`PRESSES`].
+    recorders: [ShortcutRecorderState; 3],
+    /// Shortcuts that couldn't be registered, with why.
+    hotkey_problems: Vec<(Press, String)>,
+    searxng_input: TextEdit,
     searxng_check: Option<SearxngCheck>,
-    /// Bumped on every slider move, so a drag saves the config once, at the end.
-    pending_saves: u64,
-    message: Option<Message>,
-    _subscriptions: Vec<Subscription>,
+    /// The banner over the page, and its number, so a timer only clears the one it was for.
+    notice: Option<(u64, Notice)>,
+    notices: u64,
+}
+
+/// Runs `work` off the UI thread. Keys, model lists and searches all block.
+fn in_background(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(err) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        tracing::error!("couldn't start the {name} thread: {err}");
+    }
+}
+
+fn recorders(hotkeys: &Hotkeys) -> [ShortcutRecorderState; 3] {
+    hotkeys::presses(hotkeys).map(|(_, text)| ShortcutRecorderState::new(hotkeys::parse(text).ok()))
 }
 
 impl Settings {
-    pub fn new(overlay: OverlayHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let key_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("API key")
-        });
-        let fast_select = model_picker::new_select(window, cx);
-        let deep_select = model_picker::new_select(window, cx);
-        let config = cx.global::<AppState>().config.clone();
-        let opacity = cx.new(|_| {
-            SliderState::new()
-                .min(OverlaySettings::MIN_OPACITY)
-                .max(1.0)
-                .step(0.05)
-                .default_value(config.overlay.opacity())
-        });
-        let ask_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(config.hotkeys.ask.clone()));
-        let ask_deep_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(config.hotkeys.ask_deep.clone()));
-        let show_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Off")
-                .default_value(config.hotkeys.show.clone())
-        });
-        let searxng_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(cue_core::search::DEFAULT_SEARXNG_URL)
-                .default_value(config.answers.searxng_url.clone())
-        });
-        let subscriptions = vec![
-            cx.subscribe_in(&fast_select, window, |this, _, event, _, cx| {
-                this.on_model_picked(Tier::Fast, event, cx)
-            }),
-            cx.subscribe_in(&deep_select, window, |this, _, event, _, cx| {
-                this.on_model_picked(Tier::Deep, event, cx)
-            }),
-            cx.subscribe_in(
-                &opacity,
-                window,
-                |this, _, event: &SliderEvent, _, cx| match event {
-                    SliderEvent::Change(value) | SliderEvent::Release(value) => {
-                        this.set_opacity(value.start(), cx)
-                    }
-                },
-            ),
-        ];
-
-        let mut settings = Self {
-            overlay,
-            new_kind: ProviderKind::Anthropic,
-            key_input,
-            model_status: HashMap::new(),
-            fast_select,
-            deep_select,
-            opacity,
-            ask_input,
-            ask_deep_input,
-            show_input,
-            searxng_input,
-            searxng_check: None,
-            pending_saves: 0,
-            message: cx
-                .global::<AppState>()
-                .load_error
-                .clone()
-                .map(Message::Error),
-            _subscriptions: subscriptions,
+    pub fn new(hub: Hub) -> Self {
+        let (hotkeys, searxng_url, load_error) = {
+            let state = hub.state();
+            (
+                state.config.hotkeys.clone(),
+                state.config.answers.searxng_url.clone(),
+                state.load_error.clone(),
+            )
         };
-        for account in cx.global::<AppState>().config.accounts.clone() {
-            settings.load_models(account, window, cx);
+        Self {
+            hub,
+            hotkeys: None,
+            started: false,
+            page: Page::Start,
+            new_kind: ProviderKind::Anthropic,
+            provider_picker: SelectState::new(),
+            key_input: TextEdit::new(""),
+            key_shown: false,
+            adding_key: false,
+            removing: None,
+            model_status: HashMap::new(),
+            fast_picker: SelectState::new(),
+            deep_picker: SelectState::new(),
+            recorders: recorders(&hotkeys),
+            hotkey_problems: Vec::new(),
+            searxng_input: TextEdit::new(searxng_url),
+            searxng_check: None,
+            notice: load_error.map(|error| (0, Notice::Error(error))),
+            notices: 0,
         }
-        settings
     }
 
-    fn load_models(
-        &mut self,
-        account: ProviderAccount,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Everything that needs the running app: the hotkeys, each key's model list, the
+    /// overlay's first appearance and the update check. Headless runs never get here.
+    pub fn start(&mut self) {
+        if std::mem::replace(&mut self.started, true) {
+            return;
+        }
+        let (hotkeys, accounts) = {
+            let state = self.hub.state();
+            (state.config.hotkeys.clone(), state.config.accounts.clone())
+        };
+
+        // Kept even if some fail: shortcuts fixed in the settings then work right away.
+        let mut service = HotkeyService::new(self.hub.clone());
+        let failed = service.bind(&hotkeys);
+        self.hotkeys = Some(service);
+        self.hotkeys_bound(&hotkeys, failed);
+
+        for account in accounts {
+            self.load_models(account);
+        }
+
+        // The idle overlay shows which keys to press, and lets clicks through.
+        overlay::keep_on_screen(&self.hub);
+        self.hub.overlay().show();
+        updates::on_startup(&self.hub);
+    }
+
+    /// Shows which of `hotkeys` couldn't be registered, where they can be changed.
+    fn hotkeys_bound(&mut self, hotkeys: &Hotkeys, failed: Vec<(Press, String)>) {
+        self.recorders = recorders(hotkeys);
+        for (press, err) in &failed {
+            tracing::warn!(?press, "shortcut not registered: {err}");
+            if let Some(index) = PRESSES.iter().position(|candidate| candidate == press) {
+                // Recording the same keys again then tries them again.
+                self.recorders[index].mark_unregistered();
+            }
+        }
+        if failed.is_empty() {
+            tracing::info!(
+                fast = %hotkeys.ask,
+                deep = %hotkeys.ask_deep,
+                show = %hotkeys.show,
+                "hotkeys registered"
+            );
+        } else {
+            self.tell(Notice::Error(
+                "Some shortcuts couldn't be registered. Pick other keys under Shortcuts.".into(),
+            ));
+        }
+        self.hotkey_problems = failed;
+    }
+
+    /// Puts `notice` over the page. One that only confirms something leaves by itself; an
+    /// error stays until it's closed or replaced.
+    fn tell(&mut self, notice: Notice) {
+        self.notices += 1;
+        let id = self.notices;
+        let stays = matches!(notice, Notice::Error(_));
+        self.notice = Some((id, notice));
+        if stays {
+            return;
+        }
+        let settings = self.hub.settings().clone();
+        in_background("cue-notice", move || {
+            std::thread::sleep(NOTICE_STAYS);
+            settings.update_if(move |settings, tx| {
+                if !matches!(&settings.notice, Some((current, _)) if *current == id) {
+                    return false;
+                }
+                settings.notice = None;
+                // Nobody clicked, but the banner should still fold away rather than vanish.
+                tx.animated();
+                true
+            });
+        });
+    }
+
+    /// Saves the config and shows what went wrong, if anything did.
+    fn save_now(&mut self) {
+        let saved = self.hub.state().save();
+        if let Err(err) = saved {
+            self.tell(Notice::Error(format!("Couldn't save settings: {err:#}")));
+        }
+    }
+
+    fn go(&mut self, page: Page) {
+        self.page = page;
+        self.removing = None;
+    }
+
+    fn load_models(&mut self, account: ProviderAccount) {
         self.model_status
             .insert(account.id.clone(), ModelStatus::Loading);
-        cx.notify();
-
-        let id = account.id.clone();
-        let request = cx.background_spawn(async move {
-            let key = secrets::api_key(&account.id).map_err(|err| err.to_string())?;
-            let provider = providers::connect(&account, key).map_err(|err| err.to_string())?;
-            provider.list_models().map_err(|err| err.to_string())
+        let settings = self.hub.settings().clone();
+        in_background("cue-list-models", move || {
+            let id = account.id.clone();
+            let result: Result<Vec<ModelInfo>, String> = secrets::api_key(&account.id)
+                .map_err(|err| err.to_string())
+                .and_then(|key| providers::connect(&account, key).map_err(|err| err.to_string()))
+                .and_then(|provider| provider.list_models().map_err(|err| err.to_string()));
+            settings.update(move |settings, tx| {
+                settings.models_listed(id, result);
+                // The spinner gives way to the count, and the setup steps tick over.
+                tx.animated();
+            });
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let result: Result<Vec<ModelInfo>, String> = request.await;
-            this.update_in(cx, |this, window, cx| {
-                let status = match result {
-                    Ok(models) => {
-                        tracing::info!(account = %id, models = models.len(), "listed models");
-                        let status = ModelStatus::Loaded(models.len());
-                        cx.global_mut::<AppState>()
-                            .models
-                            .insert(id.clone(), models);
-                        status
-                    }
-                    Err(err) => {
-                        tracing::warn!(account = %id, "couldn't list models: {err}");
-                        ModelStatus::Failed(err)
-                    }
-                };
-                this.model_status.insert(id, status);
-                this.apply_recommendations(cx);
-                this.refresh_selects(window, cx);
-                game_editor::refresh_models(cx);
-            })
-        })
-        .detach();
+    }
+
+    fn models_listed(&mut self, id: String, result: Result<Vec<ModelInfo>, String>) {
+        // The key may have been removed while its models were loading.
+        if self.hub.state().config.account(&id).is_none() {
+            return;
+        }
+        let status = match result {
+            Ok(models) => {
+                tracing::info!(account = %id, models = models.len(), "listed models");
+                let status = ModelStatus::Loaded(models.len());
+                self.hub.state().models.insert(id.clone(), models);
+                status
+            }
+            Err(err) => {
+                tracing::warn!(account = %id, "couldn't list models: {err}");
+                ModelStatus::Failed(err)
+            }
+        };
+        self.model_status.insert(id, status);
+        self.apply_recommendations();
+        // The profile editor's pickers list the models too.
+        self.hub.refresh();
     }
 
     /// Fills each unset tier with the recommended model. The user can change it anytime.
-    fn apply_recommendations(&mut self, cx: &mut Context<Self>) {
-        let state = cx.global::<AppState>();
-        let available = model_picker::available(&state.config, &state.models);
-        let fast = recommend(Tier::Fast, &available);
-        let deep = recommend(Tier::Deep, &available);
-        // Without a stronger model that takes images, "deep" uses the fast pick.
-        let deep_falls_back = deep.is_none() && fast.is_some();
-        let deep = deep.or_else(|| fast.clone());
+    fn apply_recommendations(&mut self) {
+        let saved = {
+            let mut state = self.hub.state();
+            let (fast, deep) = {
+                let available = model_picker::available(&state.config, &state.models);
+                (
+                    recommend(Tier::Fast, &available),
+                    recommend(Tier::Deep, &available),
+                )
+            };
+            // Without a stronger model that takes images, "deep" uses the fast pick.
+            let deep_falls_back = deep.is_none() && fast.is_some();
+            let deep = deep.or_else(|| fast.clone());
 
-        let state = cx.global_mut::<AppState>();
-        let mut picked = false;
-        for (slot, pick) in [
-            (&mut state.config.fast_model, fast),
-            (&mut state.config.deep_model, deep),
-        ] {
-            if slot.is_none() && pick.is_some() {
-                *slot = pick;
-                picked = true;
+            let mut picked = false;
+            let config = &mut state.config;
+            for (slot, pick) in [
+                (&mut config.fast_model, fast),
+                (&mut config.deep_model, deep),
+            ] {
+                if slot.is_none() && pick.is_some() {
+                    *slot = pick;
+                    picked = true;
+                }
             }
-        }
-        if !picked {
-            return;
-        }
+            if !picked {
+                return;
+            }
+            state.save().map(|()| deep_falls_back)
+        };
 
-        self.message = Some(match state.save() {
-            Ok(()) if deep_falls_back => Message::Info(
-                "Picked the recommended fast model. None of your keys has a stronger model \
-                 that takes images, so deep answers use it too. You can change both below."
+        self.tell(match saved {
+            Ok(true) => Notice::Info(
+                "Cue picked the recommended fast model. None of your keys has a stronger model \
+                 that takes images, so deep answers use it too. Change either under Models."
                     .into(),
             ),
-            Ok(()) => {
-                Message::Info("Picked the recommended models. You can change them below.".into())
-            }
-            Err(err) => Message::Error(format!("Couldn't save settings: {err:#}")),
+            Ok(false) => Notice::Info(
+                "Cue picked the recommended models. Change them anytime under Models.".into(),
+            ),
+            Err(err) => Notice::Error(format!("Couldn't save settings: {err:#}")),
         });
     }
 
-    fn refresh_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (tier, select) in [
-            (Tier::Fast, self.fast_select.clone()),
-            (Tier::Deep, self.deep_select.clone()),
-        ] {
-            let state = cx.global::<AppState>();
-            let available = model_picker::available(&state.config, &state.models);
-            let recommended = recommend(tier, &available);
-            let choices = model_picker::choices(&available, recommended.as_ref());
-            let current = state.config.model_for(tier).cloned();
-            model_picker::fill(&select, choices, &current, window, cx);
-        }
-        cx.notify();
-    }
-
-    fn on_model_picked(
-        &mut self,
-        tier: Tier,
-        event: &SelectEvent<Vec<ModelChoice>>,
-        cx: &mut Context<Self>,
-    ) {
-        let SelectEvent::Confirm(Some(Some(model))) = event else {
+    fn pick_model(&mut self, tier: Tier, id: &str) {
+        let Some(Some(model)) = model_picker::from_id(id) else {
             return;
         };
-        let state = cx.global_mut::<AppState>();
-        match tier {
-            Tier::Fast => state.config.fast_model = Some(model.clone()),
-            Tier::Deep => state.config.deep_model = Some(model.clone()),
+        {
+            let mut state = self.hub.state();
+            match tier {
+                Tier::Fast => state.config.fast_model = Some(model),
+                Tier::Deep => state.config.deep_model = Some(model),
+            }
         }
-        self.message = state
-            .save()
-            .err()
-            .map(|err| Message::Error(format!("Couldn't save settings: {err:#}")));
-        cx.notify();
+        self.save_now();
+        // A profile's "use the default" entry names the default.
+        self.hub.refresh();
     }
 
-    fn add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_account(&mut self) {
+        if self.adding_key {
+            return;
+        }
         let kind = self.new_kind;
-        let key = self.key_input.read(cx).value().trim().to_owned();
+        let key = self.key_input.text.trim().to_owned();
         if kind.needs_api_key() && key.is_empty() {
-            self.message = Some(Message::Error(format!(
+            self.tell(Notice::Error(format!(
                 "Paste your {} API key first.",
                 kind.display_name()
             )));
-            cx.notify();
             return;
         }
 
@@ -285,852 +400,1742 @@ impl Settings {
             label: None,
             base_url: None,
         };
-        let save_key = {
-            let id = account.id.clone();
-            cx.background_spawn(async move {
-                if key.is_empty() {
-                    Ok(())
-                } else {
-                    secrets::set_api_key(&id, &key)
-                }
-            })
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let saved = save_key.await;
-            this.update_in(cx, |this, window, cx| {
-                if let Err(err) = saved {
-                    tracing::error!("couldn't store the key: {err}");
-                    this.message = Some(Message::Error(format!("Couldn't store the key: {err}")));
-                    cx.notify();
-                    return;
-                }
-                this.key_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                let state = cx.global_mut::<AppState>();
-                state.config.accounts.push(account.clone());
-                this.message = state
-                    .save()
-                    .err()
-                    .map(|err| Message::Error(format!("Couldn't save settings: {err:#}")));
-                this.load_models(account, window, cx);
-            })
-        })
-        .detach();
+        self.adding_key = true;
+        let settings = self.hub.settings().clone();
+        in_background("cue-store-key", move || {
+            let stored = if key.is_empty() {
+                Ok(())
+            } else {
+                secrets::set_api_key(&account.id, &key).map_err(|err| err.to_string())
+            };
+            settings.update(move |settings, tx| {
+                settings.key_stored(account, stored);
+                // The new key's row rises into the list.
+                tx.animated();
+            });
+        });
     }
 
-    fn remove_account(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let state = cx.global_mut::<AppState>();
-        state.config.forget_account(id);
-        state.models.remove(id);
-        self.message = state
-            .save()
-            .err()
-            .map(|err| Message::Error(format!("Couldn't save settings: {err:#}")));
+    fn key_stored(&mut self, account: ProviderAccount, stored: Result<(), String>) {
+        self.adding_key = false;
+        if let Err(err) = stored {
+            tracing::error!("couldn't store the key: {err}");
+            self.tell(Notice::Error(format!("Couldn't store the key: {err}")));
+            return;
+        }
+        // Wiped, not just dropped: this was the only copy of the key outside the keychain.
+        self.key_input.replace_text("");
+        self.key_shown = false;
+        self.hub.state().config.accounts.push(account.clone());
+        self.notice = None;
+        self.save_now();
+        self.load_models(account);
+    }
+
+    fn remove_account(&mut self, id: &str) {
+        self.removing = None;
+        {
+            let mut state = self.hub.state();
+            state.config.forget_account(id);
+            state.models.remove(id);
+        }
+        self.save_now();
         self.model_status.remove(id);
 
         let id = id.to_owned();
-        cx.background_spawn(async move {
+        in_background("cue-delete-key", move || {
             if let Err(err) = secrets::delete_api_key(&id) {
                 tracing::error!(account = %id, "couldn't delete the key: {err}");
             }
-        })
-        .detach();
-        self.apply_recommendations(cx);
-        self.refresh_selects(window, cx);
-        game_editor::refresh_models(cx);
-    }
-
-    fn save_now(&mut self, cx: &mut Context<Self>) {
-        self.message = cx
-            .global::<AppState>()
-            .save()
-            .err()
-            .map(|err| Message::Error(format!("Couldn't save settings: {err:#}")));
-        cx.notify();
-    }
-
-    fn save_soon(&mut self, cx: &mut Context<Self>) {
-        self.pending_saves += 1;
-        let save = self.pending_saves;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(400))
-                .await;
-            this.update(cx, |this, cx| {
-                if this.pending_saves == save {
-                    this.save_now(cx);
-                }
-            })
-        })
-        .detach();
-    }
-
-    fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
-        cx.global_mut::<AppState>().config.overlay.theme = theme.to_owned();
-        self.save_now(cx);
-        // The overlay previews the change right away.
-        cx.refresh_windows();
-    }
-
-    fn set_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
-        cx.global_mut::<AppState>().config.overlay.opacity = opacity;
-        self.save_soon(cx);
-        cx.refresh_windows();
-    }
-
-    fn apply_hotkeys(&mut self, cx: &mut Context<Self>) {
-        let shortcuts = Hotkeys {
-            ask: self.ask_input.read(cx).value().trim().to_owned(),
-            ask_deep: self.ask_deep_input.read(cx).value().trim().to_owned(),
-            show: self.show_input.read(cx).value().trim().to_owned(),
-        };
-        let bound = if cx.has_global::<HotkeyService>() {
-            cx.update_global::<HotkeyService, _>(|service, _| service.bind(&shortcuts))
-        } else {
-            Err(anyhow::anyhow!("the hotkey listener isn't running"))
-        };
-        match bound {
-            Ok(()) => {
-                let show = if shortcuts.show.is_empty() {
-                    "no shortcut to bring back the last conversation".to_owned()
-                } else {
-                    format!(
-                        "{} to bring back the last conversation",
-                        hotkeys::pretty(&shortcuts.show)
-                    )
-                };
-                let message = format!(
-                    "Shortcuts updated: {} for fast, {} for deep, {show}.",
-                    hotkeys::pretty(&shortcuts.ask),
-                    hotkeys::pretty(&shortcuts.ask_deep)
-                );
-                cx.global_mut::<AppState>().config.hotkeys = shortcuts;
-                self.save_now(cx);
-                if self.message.is_none() {
-                    self.message = Some(Message::Info(message));
-                }
-                cx.refresh_windows();
-            }
-            Err(err) => {
-                self.message = Some(Message::Error(format!("Kept the old shortcuts: {err:#}")));
-                cx.notify();
-            }
-        }
-    }
-
-    fn reset_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let defaults = Hotkeys::default();
-        self.ask_input
-            .update(cx, |input, cx| input.set_value(defaults.ask, window, cx));
-        self.ask_deep_input.update(cx, |input, cx| {
-            input.set_value(defaults.ask_deep, window, cx)
         });
-        self.show_input
-            .update(cx, |input, cx| input.set_value(defaults.show, window, cx));
-        self.apply_hotkeys(cx);
+        self.apply_recommendations();
+        self.hub.refresh();
     }
 
-    fn set_effort(&mut self, tier: Tier, effort: Effort, cx: &mut Context<Self>) {
-        let answers = &mut cx.global_mut::<AppState>().config.answers;
-        match tier {
-            Tier::Fast => answers.fast_effort = effort,
-            Tier::Deep => answers.deep_effort = effort,
+    fn set_theme(&mut self, theme: &str, tx: &mut Tx) {
+        self.hub.state().config.overlay.theme = theme.to_owned();
+        self.save_now();
+        // The preview here and the overlay itself cross over to the new colors.
+        tx.color_motion(ui::COLOR_CHANGE);
+        self.hub.overlay().update(|_, tx| {
+            tx.animated();
+            tx.color_motion(ui::COLOR_CHANGE);
+        });
+    }
+
+    /// `done` is false while the slider is still being dragged, so a drag saves once.
+    fn set_opacity(&mut self, opacity: f32, done: bool) {
+        self.hub.state().config.overlay.opacity = opacity;
+        if done {
+            self.save_now();
         }
-        self.save_now(cx);
+        self.hub.overlay().update(|_, _| {});
     }
 
-    fn set_web_search(&mut self, mode: WebSearchMode, cx: &mut Context<Self>) {
-        cx.global_mut::<AppState>().config.answers.web_search = mode;
-        self.save_now(cx);
+    /// Answers a shortcut recorder: registers the new keys for `press` and saves them, or says
+    /// why they can't be used.
+    fn change_hotkey(
+        &mut self,
+        press: Press,
+        shortcut: Option<&Shortcut>,
+    ) -> Result<(), ShortcutError> {
+        // Only bringing the last conversation back can go without a shortcut.
+        if shortcut.is_none() && press != Press::Show {
+            return Err(ShortcutError::Unsupported);
+        }
+        let service = self.hotkeys.as_mut().ok_or(ShortcutError::NotRunning)?;
+        service.rebind(press, shortcut)?;
+
+        let text = shortcut.map(ToString::to_string).unwrap_or_default();
+        {
+            let mut state = self.hub.state();
+            let hotkeys = &mut state.config.hotkeys;
+            match press {
+                Press::Ask(Tier::Fast) => hotkeys.ask = text,
+                Press::Ask(Tier::Deep) => hotkeys.ask_deep = text,
+                Press::Show => hotkeys.show = text,
+            }
+        }
+        self.hotkey_problems.retain(|(failed, _)| *failed != press);
+        self.save_now();
+        // The overlay's hint names the shortcuts.
+        self.hub.refresh();
+        Ok(())
+    }
+
+    fn reset_hotkeys(&mut self) {
+        let defaults = Hotkeys::default();
+        let Some(service) = &mut self.hotkeys else {
+            return;
+        };
+        let failed = service.bind(&defaults);
+        self.hub.state().config.hotkeys = defaults.clone();
+        self.save_now();
+        self.hotkeys_bound(&defaults, failed);
+        if self.hotkey_problems.is_empty() {
+            self.tell(Notice::Info(
+                "The shortcuts are back to their defaults.".into(),
+            ));
+        }
+        self.hub.refresh();
+    }
+
+    fn set_effort(&mut self, tier: Tier, effort: Effort) {
+        {
+            let mut state = self.hub.state();
+            let answers = &mut state.config.answers;
+            match tier {
+                Tier::Fast => answers.fast_effort = effort,
+                Tier::Deep => answers.deep_effort = effort,
+            }
+        }
+        self.save_now();
+    }
+
+    fn set_web_search(&mut self, mode: WebSearchMode) {
+        self.hub.state().config.answers.web_search = mode;
+        self.save_now();
     }
 
     /// Saves the SearXNG address and runs a search against it.
-    fn check_searxng(&mut self, cx: &mut Context<Self>) {
-        let url = self.searxng_input.read(cx).value().trim().to_owned();
-        cx.global_mut::<AppState>().config.answers.searxng_url = url.clone();
-        self.save_now(cx);
+    fn check_searxng(&mut self) {
+        let url = self.searxng_input.text.trim().to_owned();
+        self.hub.state().config.answers.searxng_url = url.clone();
+        self.save_now();
         self.searxng_check = Some(SearxngCheck::Running);
-        cx.notify();
 
-        let search = cx.background_spawn(async move {
-            SearxNg::new(&url)
+        let settings = self.hub.settings().clone();
+        in_background("cue-check-searxng", move || {
+            let result = SearxNg::new(&url)
                 .results("cue test search")
-                .map_err(|err| err.to_string())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = search.await;
-            this.update(cx, |this, cx| {
-                this.searxng_check = Some(match result {
-                    Ok(results) => SearxngCheck::Passed(results.len()),
+                .map(|results| results.len())
+                .map_err(|err| err.to_string());
+            settings.update(move |settings, tx| {
+                settings.searxng_check = Some(match result {
+                    Ok(count) => SearxngCheck::Passed(count),
                     Err(err) => {
                         tracing::warn!("SearXNG check failed: {err}");
                         SearxngCheck::Failed(err)
                     }
                 });
-                cx.notify();
-            })
-        })
-        .detach();
-    }
-
-    fn render_answers(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let answers = cx.global::<AppState>().config.answers.clone();
-        let effort_row = |tier: Tier, current: Effort, cx: &mut Context<Self>| {
-            let buttons = Effort::ALL.into_iter().map(|effort| {
-                let id = SharedString::from(format!("effort-{tier:?}-{effort:?}"));
-                let button = Button::new(id).label(effort.label());
-                let button = if effort == current {
-                    button.primary()
-                } else {
-                    button.outline()
-                };
-                button
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_effort(tier, effort, cx)))
+                tx.animated();
             });
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(buttons.collect::<Vec<_>>())
-        };
-        let modes = [
-            (WebSearchMode::Off, "Off"),
-            (WebSearchMode::Provider, "Provider's search (paid)"),
-            (WebSearchMode::Searxng, "SearXNG (free, self-hosted)"),
-        ]
-        .into_iter()
-        .map(|(mode, label)| {
-            let button = Button::new(SharedString::from(format!("search-{mode:?}"))).label(label);
-            let button = if mode == answers.web_search {
-                button.primary()
-            } else {
-                button.outline()
-            };
-            button.on_click(cx.listener(move |this, _, _, cx| this.set_web_search(mode, cx)))
-        })
-        .collect::<Vec<_>>();
-
-        let search_details = match answers.web_search {
-            WebSearchMode::Off => div().text_xs().text_color(rgb(MUTED)).child(
-                "Models answer from what they already know, which can be out of date for new \
-                 games and patches.",
-            ),
-            WebSearchMode::Provider => div().text_xs().text_color(rgb(WARNING)).child(
-                "Claude, GPT and Gemini models search with their provider's own tool. The \
-                 provider bills every search on top of tokens; check its pricing. Claude models \
-                 through OpenCode can't use it (OpenCode doesn't pass the tool on), and other \
-                 models answer without searching; use SearXNG for those. Cue allows up to 4 \
-                 searches per answer and shows how many were made under it.",
-            ),
-            WebSearchMode::Searxng => {
-                let check = self.searxng_check.as_ref().map(|check| match check {
-                    SearxngCheck::Running => {
-                        div().text_xs().text_color(rgb(MUTED)).child("Searching…")
-                    }
-                    SearxngCheck::Passed(count) => div()
-                        .text_xs()
-                        .text_color(rgb(ACCENT))
-                        .child(format!("SearXNG works: {count} results for a test search.")),
-                    SearxngCheck::Failed(err) => {
-                        div().text_xs().text_color(rgb(ERROR)).child(err.clone())
-                    }
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(
-                        "Cue searches your own SearXNG instance whenever the model asks for it, \
-                         up to 4 times per answer. Searches are free and stay between you and the \
-                         search engines SearXNG uses. The model has to support tool calls. \
-                         SearXNG must serve JSON: add json under search: formats: in its \
-                         settings.yml.",
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.searxng_input)))
-                            .child(
-                                Button::new("check-searxng")
-                                    .outline()
-                                    .label("Save and test")
-                                    .disabled(matches!(
-                                        self.searxng_check,
-                                        Some(SearxngCheck::Running)
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| this.check_searxng(cx))),
-                            ),
-                    )
-                    .children(check)
-            }
-        };
-
-        section("Answers")
-            .child(div().text_sm().child("Thinking effort for fast answers"))
-            .child(effort_row(Tier::Fast, answers.fast_effort, cx))
-            .child(div().text_sm().child("Thinking effort for deep answers"))
-            .child(effort_row(Tier::Deep, answers.deep_effort, cx))
-            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                "More effort gives more thorough answers and more concrete suggestions, but \
-                 takes longer and uses more tokens. It applies to Claude, GPT and Gemini models; \
-                 others always use their own default. A game profile's own models use these \
-                 settings too.",
-            ))
-            .child(div().text_sm().child("Web search"))
-            .child(div().flex().flex_wrap().gap_2().children(modes))
-            .child(search_details)
-    }
-
-    fn render_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let overlay = &cx.global::<AppState>().config.overlay;
-        let current = themes::find(&overlay.theme).id;
-        let percent = (overlay.opacity() * 100.0).round();
-        let swatches = THEMES.iter().map(|theme| {
-            let selected = theme.id == current;
-            div()
-                .id(theme.id)
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_2()
-                .border_color(if selected {
-                    rgb(theme.accent)
-                } else {
-                    rgba(0xffffff26)
-                })
-                .bg(theme.swatch())
-                .cursor_pointer()
-                .child(div().size_3().rounded_full().bg(rgb(theme.accent)))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(theme.text))
-                        .child(theme.name),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.set_theme(theme.id, cx)))
         });
-
-        section("Appearance")
-            .child(div().text_sm().child("Overlay theme"))
-            .child(div().flex().flex_wrap().gap_2().children(swatches))
-            .child(
-                div()
-                    .text_sm()
-                    .child(format!("Overlay background opacity: {percent}%")),
-            )
-            .child(Slider::new(&self.opacity))
-            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                "Drag the overlay by its header to move it; Cue remembers where you leave it.",
-            ))
     }
 
-    fn render_hotkeys(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        section("Hotkeys")
-            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                "Modifiers and a key joined with +, like CmdOrCtrl+Shift+Space. Modifiers: \
-                 CmdOrCtrl, Cmd, Ctrl, Alt, Shift. Keys: A–Z, 0–9, F1–F12, Space, Enter, Tab, \
-                 arrow keys and more.",
-            ))
-            .child(div().text_sm().child("Ask (fast)"))
-            .child(Input::new(&self.ask_input))
-            .child(div().text_sm().child("Ask deeper"))
-            .child(Input::new(&self.ask_deep_input))
-            .child(div().text_sm().child("Bring back the last conversation"))
-            .child(Input::new(&self.show_input))
-            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                "Shows the overlay again after Esc, without a new capture. Leave it empty to \
-                 turn it off.",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("apply-hotkeys")
-                            .primary()
-                            .label("Apply")
-                            .on_click(cx.listener(|this, _, _, cx| this.apply_hotkeys(cx))),
-                    )
-                    .child(
-                        Button::new("reset-hotkeys")
-                            .ghost()
-                            .label("Reset to defaults")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.reset_hotkeys(window, cx)),
-                            ),
-                    ),
-            )
+    fn set_update_settings(&mut self, change: impl FnOnce(&mut UpdateSettings)) {
+        change(&mut self.hub.state().config.updates);
+        self.save_now();
     }
 
-    fn render_troubleshooting(&self) -> impl IntoElement {
-        let dir = Config::log_dir();
-        let location = dir.as_ref().map_or_else(
-            || "This system has no log directory.".to_owned(),
-            |dir| format!("Logs are kept for a week in {}", dir.display()),
-        );
-        section("Troubleshooting")
-            .child(div().text_xs().text_color(rgb(MUTED)).child(location))
-            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                "When reporting a bug, attach the latest log. Logs never contain API keys, \
-                 screenshots, questions, answers or window titles.",
-            ))
-            .children(dir.map(|dir| {
-                Button::new("open-logs")
-                    .outline()
-                    .label("Open log folder")
-                    .on_click(move |_, _, cx| {
-                        // The folder only exists once something has been logged.
-                        let _ = std::fs::create_dir_all(&dir);
-                        cx.open_with_system(&dir);
-                    })
-            }))
-            .child(
-                Button::new("report-bug")
-                    .ghost()
-                    .label("Report a bug on GitHub")
-                    .on_click(|_, _, cx| cx.open_url(BUG_REPORT_URL)),
-            )
-    }
-
-    fn show_overlay(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = self
-            .overlay
-            .update(cx, |overlay, window, cx| overlay.show(window, cx))
-        {
-            self.message = Some(Message::Error(format!(
-                "Couldn't show the overlay: {err:#}"
-            )));
-            cx.notify();
+    fn open_url(&mut self, url: &str, tx: &mut Tx) {
+        if let Err(err) = tx.open_url(url) {
+            tracing::warn!("couldn't open {url}: {err}");
+            self.tell(Notice::Error(format!("Couldn't open {url}: {err}")));
         }
     }
 
-    fn toggle_click_through(&mut self, cx: &mut Context<Self>) {
-        let result = self.overlay.update(cx, |overlay, window, cx| {
-            let enabled = !overlay.click_through();
-            overlay.set_click_through(enabled, window, cx)
-        });
-        if let Ok(Err(err)) | Err(err) = result {
-            self.message = Some(Message::Error(format!(
-                "Couldn't change click-through: {err:#}"
-            )));
-        }
-        cx.notify();
-    }
-
-    fn render_accounts(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let accounts = cx.global::<AppState>().config.accounts.clone();
-        let rows = accounts.into_iter().map(|account| {
-            let status = match self.model_status.get(&account.id) {
-                Some(ModelStatus::Loaded(count)) => div()
-                    .text_color(rgb(MUTED))
-                    .child(format!("{count} models")),
-                Some(ModelStatus::Failed(err)) => div().text_color(rgb(ERROR)).child(err.clone()),
-                Some(ModelStatus::Loading) | None => {
-                    div().text_color(rgb(MUTED)).child("Loading models…")
-                }
-            };
-            let id = account.id.clone();
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(account.display_name().to_owned())
-                        .child(status.text_xs().truncate()),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("remove-{}", account.id)))
-                        .ghost()
-                        .label("Remove")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.remove_account(&id, window, cx)
-                        })),
-                )
-        });
-
-        let kinds = ProviderKind::ALL
-            .into_iter()
-            .filter(|kind| kind.needs_api_key())
-            .map(|kind| {
-                let supported = providers::is_supported(kind);
-                let label = if supported {
-                    kind.display_name().to_owned()
-                } else {
-                    format!("{} (soon)", kind.display_name())
-                };
-                let button = Button::new(kind.slug()).label(label).disabled(!supported);
-                let button = if kind == self.new_kind {
-                    button.primary()
-                } else {
-                    button.outline()
-                };
-                button.on_click(cx.listener(move |this, _, _, cx| {
-                    this.new_kind = kind;
-                    cx.notify();
-                }))
-            });
-
-        section("Provider keys")
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Keys are stored in your system keychain, never in Cue's config file."),
-            )
-            .children(rows)
-            .child(div().flex().flex_wrap().gap_2().children(kinds))
-            .children((self.new_kind == ProviderKind::OpenCodeGo).then(|| {
-                div().text_xs().text_color(rgb(WARNING)).child(
-                    "OpenCode Go is meant for coding agents (see opencode.ai/docs/go). Cue \
-                     identifies itself honestly, but OpenCode may limit or flag game questions \
-                     sent through it. OpenCode Zen or a direct provider key avoids this.",
-                )
-            }))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.key_input).mask_toggle()),
-                    )
-                    .child(
-                        Button::new("add-account")
-                            .primary()
-                            .label("Add key")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_account(window, cx)),
-                            ),
-                    ),
-            )
+    fn show_overlay(&mut self) {
+        self.hub.overlay().update(|overlay, tx| overlay.show(tx));
     }
 }
 
-impl Settings {
-    fn set_update_settings(
-        &mut self,
-        change: impl FnOnce(&mut cue_core::UpdateSettings),
-        cx: &mut Context<Self>,
-    ) {
-        change(&mut cx.global_mut::<AppState>().config.updates);
-        self.save_now(cx);
+/// How far along the player is in getting Cue to answer.
+struct Setup {
+    has_key: bool,
+    has_models: bool,
+    has_asked: bool,
+}
+
+impl Setup {
+    fn of(state: &AppState) -> Self {
+        let config = &state.config;
+        Self {
+            has_key: !config.accounts.is_empty(),
+            has_models: config.fast_model.is_some() && config.deep_model.is_some(),
+            has_asked: !state.recent_windows.is_empty(),
+        }
     }
 
-    /// The notice at the top of the window while a newer version is waiting or installing.
-    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let status = cx.global::<AppState>().update.clone();
-        let (release, text, color, can_act) = match &status {
-            UpdateStatus::Available(release) => (
-                release,
-                format!(
-                    "Cue {} is available. You have {}.",
-                    release.version,
-                    update::CURRENT_VERSION
-                ),
-                ACCENT,
-                true,
-            ),
-            UpdateStatus::Installing(release) => (
-                release,
-                format!("Downloading and installing Cue {}…", release.version),
-                ACCENT,
-                false,
-            ),
-            UpdateStatus::Restarting(release) => (
-                release,
-                format!("Cue {} is installed. Restarting…", release.version),
-                ACCENT,
-                false,
-            ),
-            UpdateStatus::Failed {
-                release: Some(release),
-                error,
-            } => (release, error.clone(), ERROR, true),
-            _ => return None,
-        };
-        let blocker = update::install_blocker();
-        let actions = can_act.then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(update_button(release, blocker.is_some()))
-                .child(
-                    Button::new("release-notes")
-                        .ghost()
-                        .label("What's new")
-                        .on_click({
-                            let url = release.notes_url.clone();
-                            move |_, _, cx| cx.open_url(&url)
-                        }),
-                )
-        });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(color))
-                .child(div().text_sm().text_color(rgb(color)).child(text))
-                .children(can_act.then_some(blocker).flatten().map(|reason| {
-                    div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{reason} Download the new version from GitHub instead."
-                    ))
-                }))
-                .children(actions),
+    fn ready(&self) -> bool {
+        self.has_key && self.has_models
+    }
+
+    /// Whether `page` has something the player still has to do.
+    fn needs(&self, page: Page) -> bool {
+        match page {
+            Page::Providers => !self.has_key,
+            Page::Models => self.has_key && !self.has_models,
+            _ => false,
+        }
+    }
+}
+
+fn dot(color: Color) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(color)
+}
+
+fn nav_row(k: &Kit, page: Page, selected: bool, attention: bool) -> El {
+    let ink = if selected {
+        k.c.text_base
+    } else {
+        k.c.text_muted
+    };
+    // The highlight belongs to whichever row is selected, so it slides from the old row to
+    // the new one instead of blinking between them.
+    let highlight = selected.then(|| {
+        el().key("highlight")
+            .matched("nav-highlight")
+            .matched_in_place()
+            .matched_motion(tok::motion::SNAP)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radius(7.0)
+            .fill(k.c.layer_03)
+    });
+    row()
+        .key(format!("nav-{}", page.key()))
+        .role("button")
+        .label(page.title())
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(7.0)
+        .cursor(Cursor::Pointer)
+        .hover(k.c.hover)
+        .on_press(move |settings: &mut Settings| settings.go(page))
+        .children(highlight)
+        .child(icon(page.icon(), 16.0).key("icon").color(ink))
+        .child(
+            text(page.title())
+                .key("title")
+                .font(BODY)
+                .color(ink)
+                .grow(1.0),
         )
-    }
+        .children(attention.then(|| dot(k.c.warning.icon).key("attention")))
+}
 
-    fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = cx.global::<AppState>();
-        let settings = state.config.updates;
-        let status = match &state.update {
-            UpdateStatus::Checking => Some(("Checking for updates…".to_owned(), MUTED)),
-            UpdateStatus::UpToDate => Some(("You have the latest version.".to_owned(), MUTED)),
-            UpdateStatus::Failed {
-                release: None,
-                error,
-            } => Some((error.clone(), ERROR)),
-            // The banner at the top covers the rest.
-            _ => None,
-        };
-        let busy = state.update.busy();
-        let blocker = update::install_blocker();
-
-        section("Updates")
-            .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                "You're running Cue {}. Cue asks GitHub for new releases; nothing about you \
-                 is sent.",
-                update::CURRENT_VERSION
-            )))
-            .children(
-                status.map(|(text, color)| div().text_sm().text_color(rgb(color)).child(text)),
-            )
-            .child(
-                Button::new("check-updates")
-                    .outline()
-                    .label("Check for updates")
-                    .disabled(busy)
-                    .on_click(|_, _, cx| updates::check(false, cx)),
-            )
-            .child(
-                Checkbox::new("check-on-startup")
-                    .label("Check for updates when Cue starts")
-                    .checked(settings.checks_on_startup())
-                    .disabled(settings.install_automatically)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        let checked = *checked;
-                        this.set_update_settings(|updates| updates.check_on_startup = checked, cx)
-                    })),
-            )
-            .child(
-                Checkbox::new("install-automatically")
-                    .label("Install updates automatically when Cue starts")
-                    .checked(settings.install_automatically)
-                    // Still lets it be turned off, which also frees "check on startup".
-                    .disabled(blocker.is_some() && !settings.install_automatically)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        let checked = *checked;
-                        this.set_update_settings(
-                            |updates| updates.install_automatically = checked,
-                            cx,
-                        )
-                    })),
-            )
-            .child(
-                div().text_xs().text_color(rgb(MUTED)).child(match blocker {
-                    Some(reason) => format!("{reason} New versions can be downloaded from GitHub."),
-                    None => "An automatic update downloads the new version, checks it against the \
-                         release's checksums and restarts Cue into it."
-                        .to_owned(),
-                }),
-            )
-    }
-
-    fn render_games(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = cx.global::<AppState>();
-        let profiles = state.config.games.iter().map(|game| {
-            let mut details = vec![format!("app: {}", game.app)];
-            if let Some(title) = &game.title_contains {
-                details.push(format!("title contains \"{title}\""));
-            }
-            if game.fast_model.is_some() || game.deep_model.is_some() {
-                details.push("own models".into());
-            }
-            if !game.notes.is_empty() {
-                details.push("notes".into());
-            }
-            let id = game.id.clone();
-            row(game.name.clone(), details.join(" · ")).child(
-                Button::new(SharedString::from(format!("edit-{}", game.id)))
-                    .ghost()
-                    .label("Edit")
-                    .on_click(move |_, _, cx| game_editor::edit_profile(&id, cx)),
-            )
-        });
-        let recent = state
-            .recent_windows
-            .iter()
-            .filter(|recent| state.config.game_for(&recent.app, &recent.title).is_none())
-            .enumerate()
-            .map(|(index, recent)| {
-                let (app, title) = (recent.app.clone(), recent.title.clone());
-                row(recent.app.clone(), recent.title.clone()).child(
-                    Button::new(("add-game", index))
-                        .outline()
-                        .label("Add profile")
-                        .on_click(move |_, _, cx| game_editor::edit_window(&app, &title, cx)),
+fn sidebar(k: &Kit, settings: &Settings, state: &AppState, setup: &Setup) -> El {
+    let rows = Page::ALL
+        .into_iter()
+        .map(|page| nav_row(k, page, page == settings.page, setup.needs(page)));
+    let (status_color, status) = if setup.ready() {
+        (k.c.success.icon, "Ready to answer")
+    } else {
+        (k.c.warning.icon, "Setup needed")
+    };
+    let update_waiting = matches!(state.update, UpdateStatus::Available(_));
+    col()
+        .key("sidebar")
+        .w(196.0)
+        .h_full()
+        .padding(12.0)
+        .gap(2.0)
+        .fill(k.c.layer_01)
+        .child(
+            col()
+                .key("brand")
+                .px(10.0)
+                .pt(6.0)
+                .pb(14.0)
+                .gap(2.0)
+                .child(
+                    text("Cue")
+                        .font(rune::TextStyle::new(17.0, 650.0))
+                        .color(k.c.text_base),
                 )
-            })
-            .collect::<Vec<_>>();
-        let empty = state.config.games.is_empty() && recent.is_empty();
-
-        section("Games")
-            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                "A profile adds your notes to every question about a game and can pick its own \
-                 models. Cue applies it whenever the game's app is the one it captures.",
-            ))
-            .children(profiles)
-            .children((!recent.is_empty()).then(|| {
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("Recently captured")
-            }))
-            .children(recent)
-            .children(empty.then(|| {
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("Capture a game with the hotkey and it shows up here.")
-            }))
-    }
+                .child(text("Game assistant").font(SMALL).color(k.c.text_muted)),
+        )
+        .children(rows)
+        .child(el().key("spacer").grow(1.0))
+        .child(
+            col()
+                .key("status")
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .key("setup")
+                        .gap(8.0)
+                        .items_center()
+                        .child(dot(status_color))
+                        .child(text(status).font(SMALL).color(k.c.text_muted)),
+                )
+                .child(
+                    text(if update_waiting {
+                        format!("Version {} · update available", update::CURRENT_VERSION)
+                    } else {
+                        format!("Version {}", update::CURRENT_VERSION)
+                    })
+                    .font(SMALL)
+                    .color(k.c.text_faint),
+                ),
+        )
 }
 
-/// Installs the release, or opens its download page when this copy can't update itself.
-fn update_button(release: &Release, blocked: bool) -> Button {
-    let button = Button::new("install-update").primary();
-    if blocked {
-        return button
-            .label(format!("Download Cue {}", release.version))
-            .on_click(|_, _, cx| cx.open_url(RELEASES_URL));
-    }
-    let release = release.clone();
-    button
-        .label(format!("Update to {}", release.version))
-        .on_click(move |_, _, cx| updates::install(release.clone(), cx))
+/// A numbered step of the setup, ticked once it's done.
+fn step(
+    k: &Kit,
+    key: &str,
+    number: u8,
+    done: bool,
+    title: &str,
+    detail: String,
+    action: Option<El>,
+) -> El {
+    let marker = if done {
+        el().key("done")
+            .size(24.0, 24.0)
+            .radius(12.0)
+            .center()
+            .fill(k.c.success.bg)
+            .border(1.0, k.c.success.border)
+            .transition(
+                Transition::scale(0.9)
+                    .combined(Transition::opacity())
+                    .springs(tok::motion::pair::POP),
+            )
+            .child(icon(k.glyph.check, 12.0).color(k.c.success.icon))
+    } else {
+        el().key("todo")
+            .size(24.0, 24.0)
+            .radius(12.0)
+            .center()
+            .border(1.0, k.c.border_strong)
+            .child(text(number.to_string()).font(SMALL).color(k.c.text_muted))
+    };
+    row()
+        .key(key)
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_center()
+        .child(el().key("marker").size(24.0, 24.0).child(marker))
+        .child(ui::labels(k, title, Some(detail)))
+        .children(action.map(|action| el().key("action").child(action)))
 }
 
-fn row(title: impl Into<SharedString>, detail: impl Into<SharedString>) -> Div {
-    div().flex().items_center().justify_between().gap_3().child(
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(div().truncate().child(title.into()))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .truncate()
-                    .child(detail.into()),
+/// A row that says what a key does: its keycaps, then the explanation.
+fn key_help(k: &Kit, key: &str, keys: &[String], title: &str, detail: &str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(12.0)
+        .items_center()
+        .child(row().key("keys").w(118.0).child(if keys.is_empty() {
+            text("Not set").font(SMALL).color(k.c.text_faint)
+        } else {
+            ui::keycaps(k, keys)
+        }))
+        .child(ui::labels(k, title, Some(detail.to_owned())))
+}
+
+fn go_button(k: &Kit, label: &str, variant: ButtonVariant, page: Page) -> El {
+    Button::new(label)
+        .variant(variant)
+        .on_press(move |settings: &mut Settings| settings.go(page))
+        .build(k)
+}
+
+fn start_page(k: &Kit, state: &AppState, setup: &Setup) -> Vec<El> {
+    let config = &state.config;
+    let keys = match config.accounts.as_slice() {
+        [] => "Paste an API key from Anthropic, OpenAI, Google or OpenCode.".to_owned(),
+        [account] => format!("{} is connected.", account.display_name()),
+        accounts => format!("{} keys are connected.", accounts.len()),
+    };
+    let model_name = |tier| {
+        config
+            .model_for(tier)
+            .map_or("none", |model| model.model.as_str())
+    };
+    let models = if setup.has_models {
+        format!(
+            "Fast: {} · Deep: {}",
+            model_name(Tier::Fast),
+            model_name(Tier::Deep)
+        )
+    } else if setup.has_key {
+        "Pick the models that answer quick and deep questions.".to_owned()
+    } else {
+        "Cue suggests models as soon as a key is connected.".to_owned()
+    };
+    let ask = hotkeys::keycaps(&config.hotkeys.ask);
+    let steps = ui::card(
+        k,
+        "steps",
+        [
+            step(
+                k,
+                "step-key",
+                1,
+                setup.has_key,
+                "Connect a provider",
+                keys,
+                Some(if setup.has_key {
+                    go_button(k, "Manage", ButtonVariant::Ghost, Page::Providers)
+                } else {
+                    go_button(k, "Add a key", ButtonVariant::Contrast, Page::Providers)
+                }),
             ),
+            step(
+                k,
+                "step-models",
+                2,
+                setup.has_models,
+                "Choose your models",
+                models,
+                setup.has_key.then(|| {
+                    let variant = if setup.has_models {
+                        ButtonVariant::Ghost
+                    } else {
+                        ButtonVariant::Contrast
+                    };
+                    go_button(k, "Choose", variant, Page::Models)
+                }),
+            ),
+            step(
+                k,
+                "step-ask",
+                3,
+                setup.has_asked,
+                "Ask in your game",
+                format!(
+                    "Press {} while you play. Cue looks at the game and answers on top of it.",
+                    hotkeys::pretty(&config.hotkeys.ask)
+                ),
+                None,
+            ),
+        ],
+    );
+
+    let how = ui::card(
+        k,
+        "keys",
+        [
+            key_help(
+                k,
+                "key-ask",
+                &ask,
+                "Quick answer",
+                "Captures the game and asks the fast model.",
+            ),
+            key_help(
+                k,
+                "key-deep",
+                &hotkeys::keycaps(&config.hotkeys.ask_deep),
+                "Deeper answer",
+                "For strategy and build questions. Slower, more thorough.",
+            ),
+            key_help(
+                k,
+                "key-show",
+                &hotkeys::keycaps(&config.hotkeys.show),
+                "Bring back the last answer",
+                "Shows the overlay again, without a new capture.",
+            ),
+            key_help(
+                k,
+                "key-hide",
+                &["Esc".to_owned()],
+                "Hide the overlay",
+                "Hands the keyboard back to the game.",
+            ),
+        ],
+    );
+
+    vec![
+        ui::page_header(
+            k,
+            "Welcome to Cue",
+            "Ask about what's on your screen without leaving the game.",
+        ),
+        ui::group(k, "setup", "Set up", steps),
+        ui::group(k, "how", "While you play", how),
+        row()
+            .key("start-actions")
+            .gap(8.0)
+            .child(
+                Button::new("Show the overlay")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(Settings::show_overlay)
+                    .build(k),
+            )
+            .child(go_button(
+                k,
+                "Change shortcuts",
+                ButtonVariant::Ghost,
+                Page::Shortcuts,
+            )),
+    ]
+}
+
+fn account_row(k: &Kit, settings: &Settings, account: &ProviderAccount) -> El {
+    let status = match settings.model_status.get(&account.id) {
+        Some(ModelStatus::Loaded(count)) => row().key("loaded").child(
+            Badge::new(format!("{count} models"))
+                .variant(BadgeVariant::Success)
+                .build(k),
+        ),
+        Some(ModelStatus::Failed(err)) => {
+            ui::paragraph(err.clone(), SMALL, k.c.danger.fg).key("failed")
+        }
+        Some(ModelStatus::Loading) | None => row()
+            .key("loading")
+            .gap(6.0)
+            .items_center()
+            .child(Spinner::new().size(12.0).build(k))
+            .child(
+                text("Listing its models…")
+                    .font(SMALL)
+                    .color(k.c.text_muted),
+            ),
+    };
+    let id = account.id.clone();
+    let confirming = settings.removing.as_deref() == Some(&account.id);
+    // Removing takes two clicks in two places. The button that was clicked turns into the
+    // way back, so a double click can't delete a key.
+    let remove_key = confirming.then(|| {
+        let id = id.clone();
+        el().key("confirm").transition(ui::rise()).child(
+            Button::new("Remove key")
+                .variant(ButtonVariant::Danger)
+                .on_press(move |settings: &mut Settings| settings.remove_account(&id))
+                .build(k),
+        )
+    });
+    let actions = row().key("actions").gap(6.0).children(remove_key).child(
+        el().key("remove").child(
+            Button::new(if confirming { "Keep" } else { "Remove" })
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |settings: &mut Settings| {
+                    settings.removing = if settings.removing.as_deref() == Some(&id) {
+                        None
+                    } else {
+                        Some(id.clone())
+                    }
+                })
+                .build(k),
+        ),
+    );
+    row()
+        .key(format!("account-{}", account.id))
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_center()
+        .transition(ui::rise())
+        .child(
+            col()
+                .key("about")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(account.display_name().to_owned())
+                        .font(BODY)
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
+                .child(status),
+        )
+        .child(actions)
+}
+
+fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Config) -> Vec<El> {
+    let accounts = if config.accounts.is_empty() {
+        ui::card(
+            k,
+            "accounts",
+            [ui::empty(
+                k,
+                "no-accounts",
+                &ui::KEY,
+                "No keys yet",
+                "Add one below and Cue can start answering.",
+            )],
+        )
+    } else {
+        ui::card(
+            k,
+            "accounts",
+            config
+                .accounts
+                .iter()
+                .map(|account| account_row(k, settings, account)),
+        )
+    };
+
+    let kinds = ProviderKind::ALL
+        .into_iter()
+        .filter(|kind| kind.needs_api_key() && providers::is_supported(*kind))
+        .map(|kind| SelectOption::new(kind.slug(), kind.display_name()));
+    let provider = Select::options("provider", kinds)
+        .label("Provider")
+        .current(Some(settings.new_kind.slug()))
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .match_trigger_width()
+        .open_state(&settings.provider_picker, |settings: &mut Settings| {
+            &mut settings.provider_picker
+        })
+        .on_choose(|settings: &mut Settings, slug, _| {
+            if let Some(kind) = ProviderKind::ALL
+                .into_iter()
+                .find(|kind| kind.slug() == slug)
+            {
+                settings.new_kind = kind;
+            }
+        })
+        .build(k, layer);
+
+    let reveal = if settings.key_shown {
+        IconButton::new(k.glyph.eye_off).label("Hide the key")
+    } else {
+        IconButton::new(k.glyph.eye).label("Show the key")
+    }
+    .on_press(|settings: &mut Settings| settings.key_shown = !settings.key_shown)
+    .build(k);
+    let key = row()
+        .key("new-key")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().key("key-input").grow(1.0).shrink().min_w(0.0).child(
+                TextInput::new(&settings.key_input)
+                    .width(None)
+                    .label("API key")
+                    .placeholder(format!(
+                        "Paste your {} key",
+                        settings.new_kind.display_name()
+                    ))
+                    .secure()
+                    .revealed(settings.key_shown)
+                    .trailing(reveal)
+                    .on_edit(|settings: &mut Settings| &mut settings.key_input)
+                    .on_submit(|settings: &mut Settings, _| settings.add_account())
+                    .build(k),
+            ),
+        )
+        .child(
+            Button::new(if settings.adding_key {
+                "Adding…"
+            } else {
+                "Add key"
+            })
+            .variant(ButtonVariant::Contrast)
+            .disabled(settings.adding_key)
+            .on_press(Settings::add_account)
+            .build(k),
+        );
+
+    let mut add = vec![
+        ui::stacked(k, "provider-row", "Provider", None, provider),
+        ui::stacked(
+            k,
+            "key-row",
+            "API key",
+            Some("Kept in your system keychain, never in Cue's config file.".to_owned()),
+            key,
+        ),
+    ];
+    if settings.new_kind == ProviderKind::OpenCodeGo {
+        add.insert(
+            1,
+            ui::padded(
+                "opencode-go",
+                Callout::warning()
+                    .title("OpenCode Go is meant for coding agents")
+                    .description(
+                        "Cue identifies itself honestly, but OpenCode may limit or flag game \
+                         questions sent through it (see opencode.ai/docs/go). OpenCode Zen or a \
+                         direct provider key avoids this.",
+                    )
+                    .build(k),
+            )
+            .transition(ui::rise()),
+        );
+    }
+
+    vec![
+        ui::page_header(
+            k,
+            "Providers",
+            "The AI services that answer your questions. Bring your own key; you pay the \
+             provider directly.",
+        ),
+        ui::group(k, "your-keys", "Your keys", accounts),
+        ui::group(k, "add-key", "Add a key", ui::card(k, "add", add)),
+    ]
+}
+
+fn model_select(
+    k: &Kit,
+    layer: &mut Vec<El>,
+    settings: &Settings,
+    state: &AppState,
+    tier: Tier,
+) -> El {
+    let available = model_picker::available(&state.config, &state.models);
+    let recommended = recommend(tier, &available);
+    let choices = model_picker::choices(&available, recommended.as_ref());
+    let picked = state.config.model_for(tier);
+    let current = picked.map(|model| model_picker::id_of(&Some(model.clone())));
+    // While its key's models are still loading, or once they stopped listing it, the pick
+    // isn't among the choices: show its id rather than an empty box.
+    let unlisted = picked
+        .filter(|model| !choices.iter().any(|choice| choice.is(model)))
+        .map(|model| model.model.clone());
+    let (key, label, picker) = match tier {
+        Tier::Fast => ("fast-model", "Fast model", &settings.fast_picker),
+        Tier::Deep => ("deep-model", "Deep model", &settings.deep_picker),
+    };
+    Select::options(key, choices.iter().map(model_picker::ModelChoice::option))
+        .label(label)
+        .current(current.as_deref())
+        .current_label(unlisted)
+        .placeholder(MODEL_PLACEHOLDER)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .match_trigger_width()
+        .open_state(picker, move |settings: &mut Settings| match tier {
+            Tier::Fast => &mut settings.fast_picker,
+            Tier::Deep => &mut settings.deep_picker,
+        })
+        .on_choose(move |settings: &mut Settings, id, _| settings.pick_model(tier, id))
+        .build(k, layer)
+}
+
+fn effort_control(k: &Kit, key: &str, current: Effort, tier: Tier) -> El {
+    let labels = Effort::ALL.map(|effort| match effort {
+        Effort::Default => "Auto",
+        effort => effort.label(),
+    });
+    let selected = Effort::ALL.iter().position(|effort| *effort == current);
+    el().key(key).child(
+        SegmentedControl::new(&labels, selected)
+            .label("Thinking effort")
+            .fit()
+            .on_pick(move |settings: &mut Settings, index, _| {
+                if let Some(effort) = Effort::ALL.get(index) {
+                    settings.set_effort(tier, *effort);
+                }
+            })
+            .build(k),
     )
 }
 
-fn section(title: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+const SEARCH_MODES: [(WebSearchMode, &str); 3] = [
+    (WebSearchMode::Off, "Off"),
+    (WebSearchMode::Provider, "Provider"),
+    (WebSearchMode::Searxng, "SearXNG"),
+];
+
+fn search_details(k: &Kit, settings: &Settings, mode: WebSearchMode) -> El {
+    match mode {
+        WebSearchMode::Off => ui::padded(
+            "search-off",
+            ui::hint(
+                k,
+                "Models answer from what they already know, which can be out of date for new \
+                 games and patches.",
+            ),
+        ),
+        WebSearchMode::Provider => ui::padded(
+            "search-provider",
+            Callout::warning()
+                .title("The provider bills every search")
+                .description(
+                    "Claude, GPT and Gemini models search with their provider's own tool, on \
+                     top of tokens; check its pricing. Claude models through OpenCode can't use \
+                     it, and other models answer without searching: use SearXNG for those. Cue \
+                     allows up to 4 searches per answer and shows how many were made.",
+                )
+                .build(k),
+        ),
+        WebSearchMode::Searxng => {
+            let running = matches!(settings.searxng_check, Some(SearxngCheck::Running));
+            let check = settings.searxng_check.as_ref().map(|check| match check {
+                SearxngCheck::Running => row()
+                    .key("check-running")
+                    .gap(6.0)
+                    .items_center()
+                    .child(Spinner::new().size(12.0).build(k))
+                    .child(text("Searching…").font(SMALL).color(k.c.text_muted)),
+                SearxngCheck::Passed(count) => ui::paragraph(
+                    format!("It works: {count} results for a test search."),
+                    SMALL,
+                    k.c.success.fg,
+                )
+                .key("check-passed")
+                .transition(ui::rise()),
+                SearxngCheck::Failed(err) => ui::paragraph(err.clone(), SMALL, k.c.danger.fg)
+                    .key("check-failed")
+                    .transition(ui::rise()),
+            });
+            let address = row()
+                .key("searxng-row")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    el().key("searxng-input")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            TextInput::new(&settings.searxng_input)
+                                .width(None)
+                                .label("SearXNG address")
+                                .placeholder(cue_core::search::DEFAULT_SEARXNG_URL)
+                                .on_edit(|settings: &mut Settings| &mut settings.searxng_input)
+                                .on_submit(|settings: &mut Settings, _| settings.check_searxng())
+                                .build(k),
+                        ),
+                )
+                .child(
+                    Button::new("Save and test")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(running)
+                        .on_press(Settings::check_searxng)
+                        .build(k),
+                );
+            col()
+                .key("search-searxng")
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .gap(8.0)
+                .child(ui::labels(
+                    k,
+                    "Your SearXNG address",
+                    Some(
+                        "Free, and searches stay between you and the engines SearXNG uses. The \
+                         model has to support tool calls, and SearXNG must serve JSON: add json \
+                         under search: formats: in its settings.yml. Up to 4 searches per answer."
+                            .to_owned(),
+                    ),
+                ))
+                .child(address)
+                .children(check)
+        }
+    }
+    .transition(ui::rise())
 }
 
-impl Render for Settings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = &cx.global::<AppState>().config;
-        let (ask, ask_deep) = (
-            hotkeys::pretty(&config.hotkeys.ask),
-            hotkeys::pretty(&config.hotkeys.ask_deep),
-        );
-        let show_hint = if config.hotkeys.show.is_empty() {
-            "This button brings back the last conversation without a new capture.".to_owned()
-        } else {
-            format!(
-                "{}, or this button, brings back the last conversation without a new capture.",
-                hotkeys::pretty(&config.hotkeys.show)
-            )
-        };
-        let click_through = self.overlay.read(cx).click_through();
+fn models_page(
+    k: &Kit,
+    layer: &mut Vec<El>,
+    settings: &Settings,
+    state: &AppState,
+    setup: &Setup,
+) -> Vec<El> {
+    let config = &state.config;
+    let answers = &config.answers;
+    let models = if setup.has_key {
+        ui::card(
+            k,
+            "models",
+            [
+                ui::stacked(
+                    k,
+                    "fast",
+                    format!("Fast · {}", hotkeys::pretty(&config.hotkeys.ask)),
+                    Some("For quick questions: what is this, where do I go.".to_owned()),
+                    model_select(k, layer, settings, state, Tier::Fast),
+                ),
+                ui::stacked(
+                    k,
+                    "deep",
+                    format!("Deep · {}", hotkeys::pretty(&config.hotkeys.ask_deep)),
+                    Some("For strategy: builds, bosses, what to do next.".to_owned()),
+                    model_select(k, layer, settings, state, Tier::Deep),
+                ),
+            ],
+        )
+    } else {
+        Callout::warning()
+            .title("Connect a provider first")
+            .description("Models show up here once Cue has a key to list them with.")
+            .action(go_button(
+                k,
+                "Add a key",
+                ButtonVariant::Contrast,
+                Page::Providers,
+            ))
+            .build(k)
+            .key("models")
+    };
 
-        div()
-            .id("settings")
-            .size_full()
-            .overflow_y_scroll()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Cue settings"))
-            .children(self.render_update_banner(cx))
-            .children(self.message.as_ref().map(|message| match message {
-                Message::Info(text) => div().text_sm().text_color(rgb(MUTED)).child(text.clone()),
-                Message::Error(text) => div().text_sm().text_color(rgb(ERROR)).child(text.clone()),
-            }))
-            .child(self.render_accounts(cx))
-            .child(
-                section("Models")
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(
-                        "Cue only suggests models. Pick any model your keys can reach that accepts images.",
-                    ))
-                    .child(div().text_sm().child(format!("Fast — quick questions ({ask})")))
-                    .child(Select::new(&self.fast_select).placeholder("Pick a model (add a key first if the list is empty)"))
-                    .child(div().text_sm().child(format!("Deep — strategy ({ask_deep})")))
-                    .child(Select::new(&self.deep_select).placeholder("Pick a model (add a key first if the list is empty)")),
+    let effort = ui::card(
+        k,
+        "effort",
+        [
+            ui::setting(
+                k,
+                "fast-effort-row",
+                "Fast answers",
+                None,
+                effort_control(k, "fast-effort", answers.fast_effort, Tier::Fast),
+            ),
+            ui::setting(
+                k,
+                "deep-effort-row",
+                "Deep answers",
+                None,
+                effort_control(k, "deep-effort", answers.deep_effort, Tier::Deep),
+            ),
+        ],
+    );
+
+    let labels = SEARCH_MODES.map(|(_, label)| label);
+    let selected = SEARCH_MODES
+        .iter()
+        .position(|(mode, _)| *mode == answers.web_search);
+    let search = ui::card(
+        k,
+        "search",
+        [
+            ui::setting(
+                k,
+                "search-mode",
+                "Look things up on the web",
+                Some("For new games, patches and exact numbers.".to_owned()),
+                el().key("web-search").child(
+                    SegmentedControl::new(&labels, selected)
+                        .label("Web search")
+                        .fit()
+                        .on_pick(|settings: &mut Settings, index, _| {
+                            if let Some((mode, _)) = SEARCH_MODES.get(index) {
+                                settings.set_web_search(*mode);
+                            }
+                        })
+                        .build(k),
+                ),
+            ),
+            search_details(k, settings, answers.web_search),
+        ],
+    );
+
+    vec![
+        ui::page_header(
+            k,
+            "Models & answers",
+            "Which model answers each shortcut, and how hard it thinks.",
+        ),
+        col()
+            .key("models-group")
+            .w_full()
+            .gap(8.0)
+            .child(text("Models").font(HEADING).color(k.c.text_muted))
+            .child(models)
+            .child(ui::hint(
+                k,
+                "Cue only suggests models. Any model your keys reach that accepts images works.",
+            )),
+        col()
+            .key("effort-group")
+            .w_full()
+            .gap(8.0)
+            .child(text("Thinking effort").font(HEADING).color(k.c.text_muted))
+            .child(effort)
+            .child(ui::hint(
+                k,
+                "More effort gives more thorough answers, but takes longer and uses more \
+                 tokens. It applies to Claude, GPT and Gemini models; others use their own \
+                 default.",
+            )),
+        ui::group(k, "search-group", "Web search", search),
+    ]
+}
+
+fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
+    let config = &state.config;
+    let profiles = config.games.iter().map(|game| {
+        let mut details = vec![game.app.clone()];
+        if let Some(title) = &game.title_contains {
+            details.push(format!("title contains “{title}”"));
+        }
+        if game.fast_model.is_some() || game.deep_model.is_some() {
+            details.push("own models".into());
+        }
+        if !game.notes.is_empty() {
+            details.push("notes".into());
+        }
+        let id = game.id.clone();
+        ui::setting(
+            k,
+            format!("game-{}", game.id),
+            game.name.clone(),
+            Some(details.join(" · ")),
+            Button::new("Edit")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |settings: &mut Settings| {
+                    game_editor::edit_profile(&settings.hub, &id)
+                })
+                .build(k),
+        )
+        .transition(ui::rise())
+    });
+    let recent = state
+        .recent_windows
+        .iter()
+        .filter(|recent| config.game_for(&recent.app, &recent.title).is_none())
+        .enumerate()
+        .map(|(index, recent)| {
+            let (app, title) = (recent.app.clone(), recent.title.clone());
+            ui::setting(
+                k,
+                format!("recent-{index}"),
+                recent.app.clone(),
+                (!recent.title.is_empty()).then(|| recent.title.clone()),
+                Button::new("Add profile")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(move |settings: &mut Settings| {
+                        game_editor::edit_window(&settings.hub, &app, &title)
+                    })
+                    .build(k),
             )
-            .child(self.render_answers(cx))
-            .child(self.render_games(cx))
-            .child(self.render_appearance(cx))
-            .child(self.render_hotkeys(cx))
-            .child(self.render_updates(cx))
-            .child(self.render_troubleshooting())
-            .child(
-                section("Overlay")
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "Esc hides the overlay. {ask} or {ask_deep} captures the game and brings it \
-                         back. Going back to the game without Esc leaves the answer on screen, with \
-                         clicks passing through; a hotkey then brings that conversation back, and \
-                         another press captures anew. {show_hint}"
-                    )))
-                    .child(
-                        Button::new("show-overlay")
-                            .primary()
-                            .label("Show overlay")
-                            .on_click(cx.listener(|this, _, _, cx| this.show_overlay(cx))),
-                    )
-                    .child(
-                        Button::new("toggle-click-through")
-                            .outline()
-                            .label(if click_through {
-                                "Clicks pass through the overlay (click to make it interactive)"
-                            } else {
-                                "The overlay takes clicks (click to pass them through)"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_click_through(cx))),
-                    ),
-            )
+            .transition(ui::rise())
+        })
+        .collect::<Vec<_>>();
+
+    let mut page = vec![ui::page_header(
+        k,
+        "Games",
+        "A profile adds your notes to every question about a game, and can use its own models.",
+    )];
+    if config.games.is_empty() {
+        page.push(ui::card(
+            k,
+            "profiles",
+            [ui::empty(
+                k,
+                "no-games",
+                &ui::GAMEPAD,
+                "No profiles yet",
+                format!(
+                    "Press {} in a game and it shows up here.",
+                    hotkeys::pretty(&config.hotkeys.ask)
+                ),
+            )],
+        ));
+    } else {
+        page.push(ui::group(
+            k,
+            "profiles-group",
+            "Your profiles",
+            ui::card(k, "profiles", profiles),
+        ));
     }
+    if !recent.is_empty() {
+        page.push(ui::group(
+            k,
+            "recent-group",
+            "Recently captured",
+            ui::card(k, "recent", recent),
+        ));
+    }
+    page
+}
+
+/// A small copy of the overlay over a stand-in for a game, so a theme and its opacity can
+/// be judged without leaving the window.
+fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32) -> El {
+    let bar =
+        |key: &str, width: f32, color: Color| el().key(key).w(width).h(6.0).radius(3.0).fill(color);
+    let panel = col()
+        .key("mock-panel")
+        .w(210.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(9.0)
+        .fill(theme.background(opacity))
+        .border(1.0, theme.border())
+        .shadow(6.0, 16.0, Color::BLACK.alpha(0.3))
+        .child(
+            row()
+                .key("mock-header")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Cue")
+                        .font(rune::TextStyle::new(11.0, 600.0))
+                        .color(theme.text()),
+                )
+                .child(
+                    text("fast")
+                        .font(rune::TextStyle::new(9.5, 400.0))
+                        .color(theme.muted()),
+                ),
+        )
+        .child(
+            row().key("mock-question").w_full().justify_end().child(
+                el().px(8.0)
+                    .py(4.0)
+                    .radius(8.0)
+                    .fill(theme.accent().alpha(0.2))
+                    .child(
+                        text("How do I beat this boss?")
+                            .font(rune::TextStyle::new(10.0, 400.0))
+                            .color(theme.text()),
+                    ),
+            ),
+        )
+        .child(
+            col()
+                .key("mock-answer")
+                .gap(5.0)
+                .child(bar("line-1", 176.0, theme.text().alpha(0.85)))
+                .child(bar("line-2", 150.0, theme.text().alpha(0.85)))
+                .child(bar("line-3", 96.0, theme.accent())),
+        )
+        .child(
+            el().key("mock-input")
+                .w_full()
+                .h(22.0)
+                .radius(6.0)
+                .fill(theme.text().alpha(0.07))
+                .border(1.0, theme.border()),
+        );
+    // A sky, a sun and two hills: enough going on behind the panel to show how much of the
+    // game a given opacity lets through.
+    el().key("preview")
+        .w_full()
+        .h(176.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(1.0, k.c.border_muted)
+        .gradient(themes::rgb(0x2b4a6f), themes::rgb(0x9a6a4f))
+        .child(
+            el().key("sun")
+                .absolute(286.0, 20.0)
+                .size(64.0, 64.0)
+                .radius(32.0)
+                .fill(themes::rgb(0xffd98a)),
+        )
+        .child(
+            el().key("hill-back")
+                .absolute(-40.0, 104.0)
+                .size(420.0, 200.0)
+                .radius(100.0)
+                .fill(themes::rgb(0x3d6b52)),
+        )
+        .child(
+            el().key("hill-front")
+                .absolute(230.0, 124.0)
+                .size(460.0, 200.0)
+                .radius(100.0)
+                .fill(themes::rgb(0x24483a)),
+        )
+        .child(
+            row()
+                .key("mock-overlay")
+                .w_full()
+                .h_full()
+                .padding(14.0)
+                .justify_end()
+                .items_start()
+                .child(panel),
+        )
+}
+
+fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
+    let config = &state.config;
+    let overlay = &config.overlay;
+    let current = themes::find(&overlay.theme);
+    let percent = (overlay.opacity() * 100.0).round();
+    let swatches = THEMES.iter().map(|theme| {
+        let selected = theme.id == current.id;
+        row()
+            .key(format!("theme-{}", theme.id))
+            .role("button")
+            .label(theme.name)
+            .focusable(true)
+            .items_center()
+            .gap(8.0)
+            .px(12.0)
+            .py(8.0)
+            .radius(8.0)
+            .border(
+                2.0,
+                if selected {
+                    theme.accent()
+                } else {
+                    Color::WHITE.alpha(0.12)
+                },
+            )
+            .fill(theme.swatch())
+            .cursor(Cursor::Pointer)
+            .press_scale(0.97)
+            .on_press_tx(move |settings: &mut Settings, tx| settings.set_theme(theme.id, tx))
+            .child(el().size(12.0, 12.0).radius(6.0).fill(theme.accent()))
+            .child(text(theme.name).font(BODY).color(theme.text()))
+    });
+    let look = ui::card(
+        k,
+        "look",
+        [
+            ui::stacked(
+                k,
+                "theme-row",
+                "Theme",
+                None,
+                row()
+                    .key("themes")
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .children(swatches),
+            ),
+            ui::stacked(
+                k,
+                "opacity-row",
+                format!("Background opacity · {percent}%"),
+                Some("Lower lets more of the game show through.".to_owned()),
+                Slider::new("opacity", overlay.opacity())
+                    .range(OverlaySettings::MIN_OPACITY..=1.0)
+                    .step(0.05)
+                    .label("Overlay background opacity")
+                    .hide_label()
+                    .fill()
+                    .on_change(|settings: &mut Settings, opacity, done| {
+                        settings.set_opacity(opacity, done)
+                    })
+                    .build(k),
+            ),
+        ],
+    );
+    let behaviour = ui::card(
+        k,
+        "behaviour",
+        [
+            ui::setting(
+                k,
+                "click-through",
+                "Let clicks pass through",
+                Some(
+                    "On while you play, so the overlay never eats a click meant for the game. \
+                     Asking a question turns it off until you go back to the game."
+                        .to_owned(),
+                ),
+                Switch::new(state.overlay_click_through)
+                    .label("Let clicks pass through the overlay")
+                    .hide_label()
+                    .on_toggle(|settings: &mut Settings| {
+                        settings.hub.overlay().update(|overlay, _| {
+                            let enabled = !overlay.click_through();
+                            overlay.set_click_through(enabled);
+                        })
+                    })
+                    .build(k),
+            ),
+            ui::setting(
+                k,
+                "show-overlay",
+                "Show the overlay",
+                Some("If you hid it with Esc and want to see where it sits.".to_owned()),
+                Button::new("Show")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(Settings::show_overlay)
+                    .build(k),
+            ),
+        ],
+    );
+
+    vec![
+        ui::page_header(
+            k,
+            "Overlay",
+            "The panel that floats over your game. Drag it by its header to move it; Cue \
+             remembers where you leave it.",
+        ),
+        overlay_preview(k, current, overlay.opacity()),
+        ui::group(k, "look-group", "Look", look),
+        ui::group(k, "behaviour-group", "Behaviour", behaviour),
+    ]
+}
+
+fn recorder(k: &Kit, settings: &Settings, index: usize, key: &str, label: &str) -> El {
+    let press = PRESSES[index];
+    ShortcutRecorder::new(
+        key,
+        &settings.recorders[index],
+        move |settings: &mut Settings| &mut settings.recorders[index],
+    )
+    .label(label)
+    .width(220.0)
+    .on_change(move |settings: &mut Settings, shortcut, _| settings.change_hotkey(press, shortcut))
+    .error_message(move |err, shortcut| match (err, shortcut) {
+        (ShortcutError::NotRunning, _) => "Cue isn't listening for shortcuts yet.".to_owned(),
+        (_, None) => "Cue needs this one. Record other keys to change it.".to_owned(),
+        _ => shortcut_error_message(err, shortcut),
+    })
+    .build(k)
+}
+
+fn shortcuts_page(k: &Kit, settings: &Settings) -> Vec<El> {
+    let rows = [
+        (
+            "ask-hotkey",
+            "Quick answer",
+            "Captures the game and asks the fast model.",
+        ),
+        (
+            "ask-deep-hotkey",
+            "Deeper answer",
+            "Captures the game and asks the deep model.",
+        ),
+        (
+            "show-hotkey",
+            "Bring back the last answer",
+            "Shows the overlay again, without a new capture. Optional.",
+        ),
+    ];
+    let recorders = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, (key, title, detail))| {
+            ui::setting(
+                k,
+                format!("{key}-row"),
+                title,
+                Some(detail.to_owned()),
+                recorder(k, settings, index, key, title),
+            )
+        });
+    let problems = (!settings.hotkey_problems.is_empty()).then(|| {
+        let list = settings
+            .hotkey_problems
+            .iter()
+            .map(|(_, problem)| problem.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Callout::danger()
+            .title("Not every shortcut is working")
+            .description(format!("{list}\nRecord other keys for it below."))
+            .build(k)
+            .key("hotkey-problems")
+            .transition(ui::rise())
+    });
+
+    let mut page = vec![ui::page_header(
+        k,
+        "Shortcuts",
+        "They work while the game has focus. Click one, then press the keys you want.",
+    )];
+    page.extend(problems);
+    page.push(ui::card(k, "recorders", recorders));
+    page.push(ui::hint(
+        k,
+        "A shortcut needs Ctrl, Alt or Cmd, unless it's an F key. Esc cancels recording, and \
+         Backspace clears an optional shortcut.",
+    ));
+    page.push(
+        row().key("hotkey-actions").child(
+            Button::new("Reset to defaults")
+                .variant(ButtonVariant::Outline)
+                .on_press(Settings::reset_hotkeys)
+                .build(k),
+        ),
+    );
+    page
+}
+
+/// Installs the release, or opens its download page when this copy can't update itself.
+fn update_button(k: &Kit, release: &Release, blocked: bool) -> El {
+    if blocked {
+        return Button::new(format!("Download Cue {}", release.version))
+            .variant(ButtonVariant::Contrast)
+            .on_press_tx(|settings: &mut Settings, tx| settings.open_url(RELEASES_URL, tx))
+            .build(k);
+    }
+    let label = format!("Update to {}", release.version);
+    let release = release.clone();
+    Button::new(label)
+        .variant(ButtonVariant::Contrast)
+        .on_press(move |settings: &mut Settings| updates::install(release.clone(), &settings.hub))
+        .build(k)
+}
+
+/// The notice over every page while a newer version is waiting or installing.
+fn update_banner(k: &Kit, status: &UpdateStatus) -> Option<El> {
+    let blocker = update::install_blocker();
+    let callout = match status {
+        UpdateStatus::Available(release) => {
+            let notes_url = release.notes_url.clone();
+            let description = match blocker {
+                Some(reason) => format!(
+                    "You have {}. {reason} Download the new version from GitHub instead.",
+                    update::CURRENT_VERSION
+                ),
+                None => format!("You have {}.", update::CURRENT_VERSION),
+            };
+            Callout::info()
+                .title(format!("Cue {} is available", release.version))
+                .description(description)
+                .action(update_button(k, release, blocker.is_some()))
+                .action(
+                    Button::new("What's new")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press_tx(move |settings: &mut Settings, tx| {
+                            settings.open_url(&notes_url, tx)
+                        })
+                        .build(k),
+                )
+        }
+        UpdateStatus::Installing(release) => Callout::info()
+            .leading(Spinner::new().size(14.0).build(k))
+            .title(format!("Installing Cue {}…", release.version)),
+        UpdateStatus::Restarting(release) => {
+            Callout::success().title(format!("Cue {} is installed. Restarting…", release.version))
+        }
+        UpdateStatus::Failed {
+            release: Some(release),
+            error,
+        } => Callout::danger()
+            .title("The update didn't install")
+            .description(error.clone())
+            .action(update_button(k, release, blocker.is_some())),
+        _ => return None,
+    };
+    Some(callout.build(k).key("update-banner").transition(ui::rise()))
+}
+
+fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
+    let settings = state.config.updates;
+    let (status, status_color) = match &state.update {
+        UpdateStatus::Checking => ("Checking for updates…".to_owned(), k.c.text_muted),
+        UpdateStatus::UpToDate => ("You have the latest version.".to_owned(), k.c.success.fg),
+        UpdateStatus::Failed {
+            release: None,
+            error,
+        } => (error.clone(), k.c.danger.fg),
+        UpdateStatus::Available(release) => (
+            format!("Cue {} is available.", release.version),
+            k.c.info.fg,
+        ),
+        _ => (
+            "Cue asks GitHub for new releases; nothing about you is sent.".to_owned(),
+            k.c.text_muted,
+        ),
+    };
+    let busy = state.update.busy();
+    let blocker = update::install_blocker();
+    let check = if busy {
+        row()
+            .key("checking")
+            .h(28.0)
+            .px(8.0)
+            .items_center()
+            .child(Spinner::new().size(14.0).build(k))
+    } else {
+        row().key("check").child(
+            Button::new("Check now")
+                .variant(ButtonVariant::Outline)
+                .on_press(|settings: &mut Settings| updates::check(false, &settings.hub))
+                .build(k),
+        )
+    };
+
+    let version = row()
+        .key("version")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(16.0)
+        .items_center()
+        .child(
+            col()
+                .key("about")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(format!("Cue {}", update::CURRENT_VERSION))
+                        .font(BODY)
+                        .color(k.c.text_base),
+                )
+                .child(ui::paragraph(status, SMALL, status_color).key("status")),
+        )
+        .child(check);
+    let updates = ui::card(
+        k,
+        "updates",
+        [
+            version,
+            ui::setting(
+                k,
+                "check-on-startup",
+                "Check when Cue starts",
+                None,
+                Switch::new(settings.checks_on_startup())
+                    .label("Check for updates when Cue starts")
+                    .hide_label()
+                    .disabled(settings.install_automatically)
+                    .on_toggle(|settings: &mut Settings| {
+                        settings.set_update_settings(|updates| {
+                            updates.check_on_startup = !updates.checks_on_startup()
+                        })
+                    })
+                    .build(k),
+            ),
+            ui::setting(
+                k,
+                "install-automatically",
+                "Install updates automatically",
+                Some(match blocker {
+                    Some(reason) => {
+                        format!("{reason} New versions can be downloaded from GitHub.")
+                    }
+                    None => "Downloads the new version when Cue starts, checks it against the \
+                             release's checksums and restarts into it."
+                        .to_owned(),
+                }),
+                Switch::new(settings.install_automatically)
+                    .label("Install updates automatically when Cue starts")
+                    .hide_label()
+                    // Still lets it be turned off, which also frees "check when Cue starts".
+                    .disabled(blocker.is_some() && !settings.install_automatically)
+                    .on_toggle(|settings: &mut Settings| {
+                        settings.set_update_settings(|updates| {
+                            updates.install_automatically = !updates.install_automatically
+                        })
+                    })
+                    .build(k),
+            ),
+        ],
+    );
+
+    let dir = Config::log_dir();
+    let location = dir.as_ref().map_or_else(
+        || "This system has no log directory.".to_owned(),
+        |dir| format!("Kept for a week in {}", dir.display()),
+    );
+    let logs = ui::setting(
+        k,
+        "logs",
+        "Logs",
+        Some(location),
+        match dir {
+            Some(dir) => Button::new("Open folder")
+                .variant(ButtonVariant::Outline)
+                .on_press_tx(move |settings: &mut Settings, tx| {
+                    // The folder only exists once something has been logged.
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(err) = tx.open_path(&dir) {
+                        settings.tell(Notice::Error(format!(
+                            "Couldn't open the log folder: {err}"
+                        )));
+                    }
+                })
+                .build(k),
+            None => el(),
+        },
+    );
+    let help = ui::card(
+        k,
+        "help",
+        [
+            logs,
+            ui::setting(
+                k,
+                "report",
+                "Something not working?",
+                Some(
+                    "Attach the latest log to your report. Logs never contain API keys, \
+                     screenshots, questions, answers or window titles."
+                        .to_owned(),
+                ),
+                Button::new("Report a bug")
+                    .variant(ButtonVariant::Outline)
+                    .on_press_tx(|settings: &mut Settings, tx| {
+                        settings.open_url(BUG_REPORT_URL, tx)
+                    })
+                    .build(k),
+            ),
+        ],
+    );
+
+    vec![
+        ui::page_header(
+            k,
+            "About",
+            "Cue is open source. Your keys and your questions stay between you and your \
+             provider.",
+        ),
+        ui::group(k, "updates-group", "Updates", updates),
+        ui::group(k, "help-group", "Troubleshooting", help),
+    ]
+}
+
+pub fn view(settings: &Settings, _: &mut Cx<Settings>) -> El {
+    let k = themes::window_kit();
+    let k = &*k;
+    let mut layer = Vec::new();
+    let state = settings.hub.state();
+    let config = &state.config;
+    let setup = Setup::of(&state);
+
+    let sections = match settings.page {
+        Page::Start => start_page(k, &state, &setup),
+        Page::Providers => providers_page(k, &mut layer, settings, config),
+        Page::Models => models_page(k, &mut layer, settings, &state, &setup),
+        Page::Games => games_page(k, &state),
+        Page::Overlay => overlay_page(k, &state),
+        Page::Shortcuts => shortcuts_page(k, settings),
+        Page::About => about_page(k, &state),
+    };
+    let scroll = col()
+        .key("scroll")
+        .w_full()
+        .h_full()
+        .px(28.0)
+        .pt(8.0)
+        .pb(28.0)
+        .gap(20.0)
+        .scroll(ScrollSpec::default())
+        .children(sections);
+    // Keyed by its page, so going to another one mounts a new page, which rises in.
+    let page = el()
+        .key(format!("page-{}", settings.page.key()))
+        .w_full()
+        .h_full()
+        .transition(ui::rise())
+        // The old page goes at once: two pages of text fading through each other is a smear.
+        .transition_motion(tok::motion::SNAP, Anim::INSTANT)
+        .child(k.scroll_bar(scroll));
+
+    let notice = settings.notice.as_ref().map(|(id, notice)| {
+        notice
+            .callout()
+            .on_close(|settings: &mut Settings| settings.notice = None)
+            .build(k)
+            .key(format!("notice-{id}"))
+            .transition(ui::rise())
+    });
+    let banners = col()
+        .key("banners")
+        .w_full()
+        .px(28.0)
+        .pt(20.0)
+        .gap(8.0)
+        .children(update_banner(k, &state.update))
+        .children(notice);
+
+    let content = col()
+        .key("content")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .child(banners)
+        .child(
+            el().key("pages")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(page),
+        );
+    let window = row()
+        .key("window")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(sidebar(k, settings, &state, &setup))
+        .child(content);
+    rune_kit::root(window, layer)
+}
+
+/// The settings window's own description: its title, size and view.
+pub fn spec() -> AppSpec<Settings> {
+    AppSpec {
+        min_size: Some((680.0, 480.0)),
+        // One per page, for headless snapshots: `cue --snap out.png --scene shortcuts`.
+        scenes: &[
+            ("start", |settings: &mut Settings| {
+                settings.page = Page::Start
+            }),
+            ("providers", |settings: &mut Settings| {
+                settings.page = Page::Providers
+            }),
+            ("models", |settings: &mut Settings| {
+                settings.page = Page::Models
+            }),
+            ("games", |settings: &mut Settings| {
+                settings.page = Page::Games
+            }),
+            ("overlay", |settings: &mut Settings| {
+                settings.page = Page::Overlay
+            }),
+            ("shortcuts", |settings: &mut Settings| {
+                settings.page = Page::Shortcuts
+            }),
+            ("about", |settings: &mut Settings| {
+                settings.page = Page::About
+            }),
+        ],
+        ..AppSpec::new("Cue", (800.0, 640.0), detached, view)
+    }
+}
+
+/// Settings that aren't connected to the other windows. `main` always supplies the real
+/// state, so this only stands in where Rune wants a way to make one.
+fn detached() -> Settings {
+    Settings::new(Hub::new(AppState::in_memory()))
 }

@@ -13,24 +13,17 @@ path = "src/main.rs"
 
 [dependencies]
 cue-core.workspace = true
-gpui-kit.workspace = true
-gpui_platform.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
 anyhow.workspace = true
-futures.workspace = true
-global-hotkey.workspace = true
-raw-window-handle.workspace = true
+# Decodes the capture for its thumbnail in the overlay.
+image.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2.workspace = true
 objc2-app-kit.workspace = true
-# Decodes the menu bar icon.
-image = { workspace = true, features = ["png"] }
-
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-tray-icon.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

@@ -1,0 +1,6 @@
+# Rune pins its own toolchain and uses library features that older stable releases don't
+# have, so Cue builds with the same one. Bump it together with the Rune commit in Cargo.toml,
+# and in .github/workflows too.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

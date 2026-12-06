@@ -3,33 +3,50 @@
 use std::collections::HashMap;
 
 use cue_core::{AccountModels, Config, ModelInfo, ModelRef};
-use gpui_kit::component::IndexPath;
-use gpui_kit::component::select::{SelectItem, SelectState};
-use gpui_kit::*;
+use rune_kit::SelectOption;
+
+/// Stands between the account and the model in a choice's id. Neither can contain it.
+const ID_SEPARATOR: char = '\u{1f}';
+/// The id of the entry that falls back to the global pick.
+const DEFAULT_ID: &str = "default";
 
 /// One entry in a model picker. `None` stands for "use the default model".
 #[derive(Clone)]
 pub struct ModelChoice {
-    title: SharedString,
+    title: String,
     value: Option<ModelRef>,
 }
 
-impl SelectItem for ModelChoice {
-    type Value = Option<ModelRef>;
-
-    fn title(&self) -> SharedString {
-        self.title.clone()
+impl ModelChoice {
+    /// Whether this entry stands for `model`.
+    pub fn is(&self, model: &ModelRef) -> bool {
+        self.value.as_ref() == Some(model)
     }
 
-    fn value(&self) -> &Option<ModelRef> {
-        &self.value
+    pub fn option(&self) -> SelectOption {
+        SelectOption::new(id_of(&self.value), self.title.clone())
     }
 }
 
-pub type ModelSelect = Entity<SelectState<Vec<ModelChoice>>>;
+/// The id a dropdown knows a pick by.
+pub fn id_of(model: &Option<ModelRef>) -> String {
+    match model {
+        Some(model) => format!("{}{ID_SEPARATOR}{}", model.account_id, model.model),
+        None => DEFAULT_ID.to_owned(),
+    }
+}
 
-pub fn new_select(window: &mut Window, cx: &mut App) -> ModelSelect {
-    cx.new(|cx| SelectState::new(Vec::new(), None, window, cx))
+/// The pick behind a dropdown id: `Some(None)` for the default entry, `None` for an id no
+/// picker made.
+pub fn from_id(id: &str) -> Option<Option<ModelRef>> {
+    if id == DEFAULT_ID {
+        return Some(None);
+    }
+    let (account_id, model) = id.split_once(ID_SEPARATOR)?;
+    Some(Some(ModelRef {
+        account_id: account_id.to_owned(),
+        model: model.to_owned(),
+    }))
 }
 
 /// The accounts whose model lists have loaded, in the user's order.
@@ -71,7 +88,7 @@ pub fn choices(
                         ""
                     };
                     ModelChoice {
-                        title: format!("{name} · {}{badge}", entry.account.display_name()).into(),
+                        title: format!("{name} · {}{badge}", entry.account.display_name()),
                         value: Some(value),
                     }
                 })
@@ -82,25 +99,23 @@ pub fn choices(
 /// A first entry that falls back to the global pick, described as `default_label`.
 pub fn default_choice(default_label: &str) -> ModelChoice {
     ModelChoice {
-        title: format!("Use the default ({default_label})").into(),
+        title: format!("Use the default ({default_label})"),
         value: None,
     }
 }
 
-/// Replaces the picker's entries and selects `current`.
-pub fn fill(
-    select: &ModelSelect,
-    choices: Vec<ModelChoice>,
-    current: &Option<ModelRef>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let selected = choices
-        .iter()
-        .position(|choice| &choice.value == current)
-        .map(IndexPath::new);
-    select.update(cx, |select, cx| {
-        select.set_items(choices, window, cx);
-        select.set_selected_index(selected, window, cx);
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_round_trip() {
+        let model = Some(ModelRef {
+            account_id: "anthropic-1".into(),
+            model: "claude-haiku-5-5".into(),
+        });
+        assert_eq!(from_id(&id_of(&model)), Some(model));
+        assert_eq!(from_id(&id_of(&None)), Some(None));
+        assert_eq!(from_id("made up"), None);
+    }
 }

@@ -4,31 +4,44 @@
 //! launching Cue again from the Start menu would start one, so a later launch asks the
 //! running copy to show its settings and exits. macOS does this itself for app bundles.
 
-use futures::channel::mpsc;
+/// This process's claim on being the running copy of Cue.
+pub struct Instance {
+    #[cfg(target_os = "windows")]
+    event: Option<win32::Event>,
+}
 
 /// Claims the running copy for this process.
 ///
 /// Returns `None` when Cue is already running: that copy has been asked to show its
-/// settings, and this one should exit. Otherwise returns a stream that yields whenever a
-/// later launch asks for the settings.
+/// settings, and this one should exit.
 ///
 /// With `wait_for_previous`, set when an update restarts Cue, a running copy is the old
 /// version on its way out: this waits a while for it to exit instead.
-pub fn claim(wait_for_previous: bool) -> Option<mpsc::UnboundedReceiver<()>> {
+pub fn claim(wait_for_previous: bool) -> Option<Instance> {
     #[cfg(target_os = "windows")]
-    return win32::claim(wait_for_previous);
+    return win32::claim(wait_for_previous).map(|event| Instance { event });
     #[cfg(not(target_os = "windows"))]
     {
         let _ = wait_for_previous;
-        // Nothing sends, so the stream simply ends.
-        let (_, requests) = mpsc::unbounded();
-        Some(requests)
+        Some(Instance {})
+    }
+}
+
+impl Instance {
+    /// Calls `show_settings`, on a thread of its own, whenever a later launch of Cue hands
+    /// over to this one.
+    pub fn on_later_launch(self, show_settings: impl Fn() + Send + 'static) {
+        #[cfg(target_os = "windows")]
+        if let Some(event) = self.event {
+            win32::listen(event, show_settings);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = show_settings;
     }
 }
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use futures::channel::mpsc;
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{
@@ -43,7 +56,14 @@ mod win32 {
     /// How long a restarted copy waits for the old one to exit.
     const RESTART_WAIT: Duration = Duration::from_secs(15);
 
-    pub fn claim(wait_for_previous: bool) -> Option<mpsc::UnboundedReceiver<()>> {
+    /// The named event later launches set. Kept open for as long as this copy runs.
+    pub struct Event(HANDLE);
+
+    // SAFETY: a kernel handle isn't tied to the thread that opened it.
+    unsafe impl Send for Event {}
+
+    /// `Some(None)` means Cue runs without the event: later launches can't find this copy.
+    pub fn claim(wait_for_previous: bool) -> Option<Option<Event>> {
         let deadline = Instant::now() + RESTART_WAIT;
         loop {
             match try_claim() {
@@ -58,7 +78,7 @@ mod win32 {
                     // Handing over would leave no Cue at all once the old copy is gone, so
                     // run anyway and share the event: later launches still find this copy.
                     tracing::warn!("the previous copy of Cue is still running; starting anyway");
-                    return Some(listen(event));
+                    return Some(Some(Event(event)));
                 }
                 Claim::Taken(event) => {
                     // SAFETY: `event` is the handle just opened. Only the foreground app may
@@ -70,7 +90,7 @@ mod win32 {
                     }
                     return None;
                 }
-                Claim::Ours(requests) => return Some(requests),
+                Claim::Ours(event) => return Some(event),
             }
         }
     }
@@ -78,7 +98,7 @@ mod win32 {
     enum Claim {
         /// Another copy holds the event, opened here as well.
         Taken(HANDLE),
-        Ours(mpsc::UnboundedReceiver<()>),
+        Ours(Option<Event>),
     }
 
     fn try_claim() -> Claim {
@@ -97,36 +117,30 @@ mod win32 {
             Ok(event) => event,
             Err(err) => {
                 tracing::warn!("couldn't check for a running copy of Cue: {err}");
-                let (_, requests) = mpsc::unbounded();
-                return Claim::Ours(requests);
+                return Claim::Ours(None);
             }
         };
         // SAFETY: read right after the call that set it.
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             return Claim::Taken(event);
         }
-        Claim::Ours(listen(event))
+        Claim::Ours(Some(Event(event)))
     }
 
-    /// Keeps `event` open for the rest of the run and yields each time a later launch sets it.
-    fn listen(event: HANDLE) -> mpsc::UnboundedReceiver<()> {
-        let (requests_tx, requests) = mpsc::unbounded();
-        // A HANDLE holds a raw pointer, which can't cross threads as is.
-        let event = event.0 as usize;
+    /// Calls `on_set` each time a later launch sets `event`, for the rest of the run.
+    pub fn listen(event: Event, on_set: impl Fn() + Send + 'static) {
         let spawned = std::thread::Builder::new()
             .name("cue-single-instance".into())
             .spawn(move || {
-                let event = HANDLE(event as *mut _);
+                // The whole wrapper moves in, so the closure is `Send` through it.
+                let event = event;
                 // SAFETY: the handle is never closed while the process runs.
-                while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
-                    if requests_tx.unbounded_send(()).is_err() {
-                        break;
-                    }
+                while unsafe { WaitForSingleObject(event.0, INFINITE) } == WAIT_OBJECT_0 {
+                    on_set();
                 }
             });
         if let Err(err) = spawned {
             tracing::warn!("couldn't wait for later launches of Cue: {err}");
         }
-        requests
     }
 }

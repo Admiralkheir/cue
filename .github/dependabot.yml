@@ -17,5 +17,16 @@ updates:
       cargo:
         patterns: ["*"]
     ignore:
-      # gpui-kit pins an exact gpui-pre snapshot; these move together by hand.
-      - dependency-name: gpui-pre-platform
+      # Rune and the crates it patches are pinned to one commit of Rune and move together,
+      # by hand: see "Bumping Rune" in CONTRIBUTING.md.
+      - dependency-name: rune
+      - dependency-name: rune-kit
+      - dependency-name: wgpu-hal
+      - dependency-name: naga
+      - dependency-name: winit
+      - dependency-name: sctk-adwaita
+      - dependency-name: parley_engine
+      - dependency-name: accesskit_windows
+      - dependency-name: accesskit_atspi_common
+      - dependency-name: accesskit_unix
+      - dependency-name: accesskit_macos
