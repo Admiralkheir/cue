@@ -17,8 +17,8 @@ use rune::{
     TextEdit, TextStyle, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
-    Badge, BadgeVariant, IconButton, IconButtonVariant, Keybind, KeybindVariant, Kit, Markdown,
-    Spinner, TextInput, glyphs,
+    Badge, BadgeVariant, Button, ButtonVariant, IconButton, IconButtonVariant, Keybind,
+    KeybindVariant, Kit, Markdown, Spinner, TextInput, glyphs,
 };
 
 use crate::app_state::Hub;
@@ -53,8 +53,15 @@ const SMALL: TextStyle = TextStyle::new(11.5, 400.0);
 enum Status {
     Idle,
     Capturing(Tier),
-    Failed(String),
+    Failed(Failure),
     Session(Box<Session>),
+}
+
+/// Why there's no capture to ask about.
+struct Failure {
+    message: String,
+    /// The system hasn't let Cue record the screen, which only its settings can change.
+    needs_screen_access: bool,
 }
 
 /// One capture and the questions asked about it.
@@ -243,7 +250,10 @@ impl Overlay {
             }
             Err(err) => {
                 tracing::warn!("capture failed: {err}");
-                Status::Failed(err.to_string())
+                Status::Failed(Failure {
+                    needs_screen_access: matches!(err, CaptureError::NoScreenAccess),
+                    message: err.to_string(),
+                })
             }
         };
 
@@ -486,6 +496,12 @@ impl Overlay {
         if self.hidden {
             return;
         }
+        // What went wrong stays up until it's closed or the capture is tried again. It would
+        // otherwise be gone before it could be read: the system's own prompt for the screen
+        // takes the focus the moment the capture fails.
+        if matches!(self.status, Status::Failed(_)) {
+            return;
+        }
         let has_answer = match &self.status {
             Status::Session(session) => {
                 session.pending.is_some()
@@ -499,7 +515,7 @@ impl Overlay {
         };
         if !has_answer {
             // The idle hint never had the keyboard, so there's nothing to leave.
-            if !matches!(self.status, Status::Idle | Status::Capturing(_)) {
+            if matches!(self.status, Status::Session(_)) {
                 self.dismiss();
             }
             return;
@@ -512,10 +528,26 @@ impl Overlay {
 
     /// Hides the overlay and hands the keyboard back to the game.
     fn dismiss(&mut self) {
+        tracing::debug!("hiding the overlay");
+        self.note_native_position();
         self.hidden = true;
         self.left_on_screen = false;
         self.hub.overlay().hide();
         self.set_click_through(true);
+    }
+
+    /// Asks the system where the overlay is, for a move Rune didn't report (a drag on macOS),
+    /// and remembers it the way [`Self::moved_to`] does. Called whenever the player leaves the
+    /// overlay, which is when a drag is over.
+    fn note_native_position(&mut self) {
+        let origin = self
+            .hub
+            .overlay()
+            .window_number()
+            .and_then(platform::window_origin);
+        if let Some((x, y)) = origin {
+            self.moved_to(x, y);
+        }
     }
 
     /// Remembers where the player dragged the overlay, once it has stopped moving.
@@ -929,7 +961,7 @@ fn view(overlay: &Overlay, _: &mut Cx<Overlay>) -> El {
                 .key("not-ready")
             })),
         Status::Capturing(_) => waiting(k, theme, "capturing", "Looking at your game…"),
-        Status::Failed(message) => col()
+        Status::Failed(failure) => col()
             .key("failed")
             .w_full()
             .gap(8.0)
@@ -947,7 +979,7 @@ fn view(overlay: &Overlay, _: &mut Cx<Overlay>) -> El {
                             .child(icon(&glyphs::WARNING, 16.0).color(theme.error())),
                     )
                     .child(
-                        text(message.clone())
+                        text(failure.message.clone())
                             .font(BODY)
                             .color(theme.text())
                             .wrap()
@@ -955,6 +987,16 @@ fn view(overlay: &Overlay, _: &mut Cx<Overlay>) -> El {
                             .shrink()
                             .min_w(0.0),
                     ),
+            )
+            .children(
+                (failure.needs_screen_access && cfg!(target_os = "macos")).then(|| {
+                    row().key("open-settings").child(
+                        Button::new("Open System Settings")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|_: &mut Overlay| platform::open_screen_recording_settings())
+                            .build(k),
+                    )
+                }),
             )
             .child(key_hint(k, theme, "retry", &ask, "to try again")),
         Status::Session(session) => session_view(session, overlay, theme, k, &ask),
@@ -1069,8 +1111,14 @@ fn on_availability(overlay: &mut Overlay, availability: Availability, _: &mut Tx
 }
 
 fn on_focus(overlay: &mut Overlay, focused: bool, _: &mut Tx) {
+    tracing::debug!(
+        focused,
+        hidden = overlay.hidden,
+        "the overlay's keyboard focus changed"
+    );
     overlay.has_keyboard = focused;
     if !focused {
+        overlay.note_native_position();
         overlay.leave();
     }
 }
@@ -1329,9 +1377,10 @@ pub mod preview {
                     overlay.status = Status::Capturing(Tier::Deep)
                 }),
                 ("failed", |overlay: &mut Overlay| {
-                    overlay.status = Status::Failed(
-                        "Cue needs the Screen Recording permission to see the game.".into(),
-                    )
+                    overlay.status = Status::Failed(super::Failure {
+                        message: cue_core::CaptureError::NoScreenAccess.to_string(),
+                        needs_screen_access: true,
+                    })
                 }),
                 ("searching", |overlay: &mut Overlay| {
                     if let Status::Session(session) = &mut overlay.status {
