@@ -33,7 +33,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c17781
 # single-instance event on Windows.
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSScreen", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",
