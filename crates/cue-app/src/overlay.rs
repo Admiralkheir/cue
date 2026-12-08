@@ -676,6 +676,8 @@ fn question_bubble(theme: &OverlayTheme, key: String, question: &str) -> El {
         .child(
             el().key("bubble")
                 .max_w(310.0)
+                .shrink()
+                .min_w(0.0)
                 .px(10.0)
                 .py(6.0)
                 .radius(12.0)
@@ -684,7 +686,9 @@ fn question_bubble(theme: &OverlayTheme, key: String, question: &str) -> El {
                     text(question.to_owned())
                         .font(BODY)
                         .color(theme.text())
-                        .wrap(),
+                        .wrap()
+                        .shrink()
+                        .min_w(0.0),
                 ),
         )
 }
@@ -1315,7 +1319,10 @@ pub mod preview {
             },
         };
         let mut conversation = Conversation::about(&capture, None);
-        conversation.push(Role::User, "How do I beat this guy on the horse?");
+        conversation.push(
+            Role::User,
+            "How do I beat this guy on the horse? He keeps knocking me down before I can get close",
+        );
         conversation.push(Role::Assistant, ANSWER);
         conversation.push(Role::User, "Where is that church?");
 
