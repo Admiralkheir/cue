@@ -54,6 +54,45 @@ pub struct OverlayPosition {
     pub y: f32,
 }
 
+/// How large the overlay and everything in it is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl TextSize {
+    pub const ALL: [TextSize; 4] = [
+        TextSize::Small,
+        TextSize::Normal,
+        TextSize::Large,
+        TextSize::ExtraLarge,
+    ];
+
+    /// What the overlay's own sizes are multiplied by.
+    pub fn scale(self) -> f32 {
+        match self {
+            TextSize::Small => 0.9,
+            TextSize::Normal => 1.0,
+            TextSize::Large => 1.15,
+            TextSize::ExtraLarge => 1.3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextSize::Small => "Small",
+            TextSize::Normal => "Normal",
+            TextSize::Large => "Large",
+            TextSize::ExtraLarge => "Extra large",
+        }
+    }
+}
+
 /// How the overlay looks and where it sits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +101,8 @@ pub struct OverlaySettings {
     pub theme: String,
     /// The panel's background opacity, from [`Self::MIN_OPACITY`] to 1.
     pub opacity: f32,
+    /// Scales the panel along with its text.
+    pub text_size: TextSize,
     /// `None` puts it in the top-right corner of the primary display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<OverlayPosition>,
@@ -85,6 +126,7 @@ impl Default for OverlaySettings {
         Self {
             theme: "midnight".into(),
             opacity: 0.8,
+            text_size: TextSize::Normal,
             position: None,
         }
     }
@@ -334,6 +376,7 @@ mod tests {
             overlay: OverlaySettings {
                 theme: "ocean".into(),
                 opacity: 0.65,
+                text_size: TextSize::Large,
                 position: Some(OverlayPosition { x: 40.0, y: 60.5 }),
             },
             games: vec![GameProfile {
@@ -414,6 +457,22 @@ mod tests {
         assert_eq!(overlay(3.0).opacity(), 1.0);
         assert_eq!(overlay(f32::NAN).opacity(), 0.8);
         assert_eq!(overlay(0.5).opacity(), 0.5);
+    }
+
+    #[test]
+    fn older_configs_get_the_normal_text_size() {
+        let config: Config = toml::from_str("[overlay]\ntheme = \"ocean\"\n").unwrap();
+        assert_eq!(config.overlay.text_size, TextSize::Normal);
+        assert_eq!(config.overlay.text_size.scale(), 1.0);
+
+        let config: Config = toml::from_str("[overlay]\ntext_size = \"extra_large\"\n").unwrap();
+        assert_eq!(config.overlay.text_size, TextSize::ExtraLarge);
+    }
+
+    #[test]
+    fn text_sizes_grow_in_order() {
+        let scales = TextSize::ALL.map(TextSize::scale);
+        assert!(scales.is_sorted_by(|a, b| a < b), "{scales:?}");
     }
 
     #[test]
