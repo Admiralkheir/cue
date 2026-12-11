@@ -17,8 +17,8 @@ pub mod update;
 
 pub use capture::{Capture, CaptureError, EncodedFrame, capture_focused_window};
 pub use config::{
-    AnswerSettings, Config, ConfigError, Hotkeys, OverlayPosition, OverlaySettings, UpdateSettings,
-    WebSearchMode,
+    AnswerSettings, Config, ConfigError, Hotkeys, OverlayPosition, OverlaySettings, TextSize,
+    UpdateSettings, WebSearchMode,
 };
 pub use conversation::{Conversation, Role, Turn};
 pub use games::{GameProfile, find_profile};

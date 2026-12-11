@@ -9,7 +9,7 @@ use cue_core::providers::{self, Completion, Event, Options, ProviderError, Searc
 use cue_core::search::SearxNg;
 use cue_core::{
     AnswerSettings, Capture, CaptureError, Conversation, OverlayPosition, ProviderAccount, Role,
-    Tier, WebSearchMode, capture_focused_window, secrets,
+    TextSize, Tier, WebSearchMode, capture_focused_window, secrets,
 };
 use rune::{
     Align, Availability, ConfiguredOverlay, Cursor, Cx, El, Key, KeyEvent, KeyPolicy, OverlayInput,
@@ -26,10 +26,13 @@ use crate::hotkeys::{self, Press};
 use crate::themes::{self, OverlayTheme};
 use crate::{game_editor, platform, ui};
 
-/// The overlay's window, in points. Only the panel inside it is drawn and takes clicks; the
-/// rest stays clear, for the panel to grow into.
+/// The overlay's window at its normal size, in points. Only the panel inside it is drawn and
+/// takes clicks; the rest stays clear, for the panel to grow into.
 const SIZE: (f32, f32) = (420.0, 600.0);
 const MARGIN: f32 = 24.0;
+/// How far the text size setting and the system's own text size can shrink or enlarge the
+/// overlay between them. Any larger and the panel outgrows a 1080p display.
+const ZOOM: std::ops::RangeInclusive<f32> = 0.75..=1.6;
 /// How long the overlay has to sit still after a drag before its position is saved.
 const SAVE_POSITION_AFTER: Duration = Duration::from_millis(500);
 /// The thumbnail of the capture, in points; decoded at twice that for sharp displays.
@@ -121,11 +124,38 @@ pub struct Overlay {
     moved_at: Instant,
     /// A thread is waiting for the overlay to stop moving, to save where it ended up.
     saving_position: bool,
+    /// The system's text size, as the view last read it; 1 until the overlay is first drawn.
+    system_text_scale: f32,
+    /// The zoom the overlay's window is sized for.
+    window_zoom: f32,
+    /// The window was resized in its default corner and hasn't reported where that put it.
+    resized_in_corner: bool,
+}
+
+/// How much larger than normal the overlay is drawn: the player's text size on top of the
+/// system's.
+fn zoom_for(text_size: TextSize, system_text_scale: f32) -> f32 {
+    let system = if system_text_scale.is_finite() && system_text_scale > 0.0 {
+        system_text_scale
+    } else {
+        1.0
+    };
+    (text_size.scale() * system).clamp(*ZOOM.start(), *ZOOM.end())
+}
+
+/// The window that holds the panel at `zoom`.
+fn window_size(zoom: f32) -> (f32, f32) {
+    (SIZE.0 * zoom, SIZE.1 * zoom)
 }
 
 impl Overlay {
     pub fn new(hub: Hub) -> Self {
+        // What `configure` sizes the window for, before the system's text size is known.
+        let window_zoom = zoom_for(hub.state().config.overlay.text_size, 1.0);
         Self {
+            system_text_scale: 1.0,
+            window_zoom,
+            resized_in_corner: false,
             hub,
             click_through: true,
             left_on_screen: false,
@@ -158,6 +188,51 @@ impl Overlay {
         });
         // The settings window shows which it is.
         self.hub.settings().update(|_, _| {});
+    }
+
+    fn zoom(&self) -> f32 {
+        zoom_for(
+            self.hub.state().config.overlay.text_size,
+            self.system_text_scale,
+        )
+    }
+
+    /// Resizes the window to hold the panel at its current zoom. Call it after the text size
+    /// setting changes; the view zooms by itself, but only into the window it's given.
+    pub fn fit_window(&mut self) {
+        let zoom = self.zoom();
+        // A headless preview draws the panel alone, with no overlay window to resize.
+        if zoom == self.window_zoom || !self.hub.is_connected() {
+            return;
+        }
+        self.window_zoom = zoom;
+        let (width, height) = window_size(zoom);
+        let saved = self.hub.state().config.overlay.position;
+        let overlay = self.hub.overlay();
+        overlay.resize((width, height));
+        match saved {
+            // Where the player put it, the panel keeps its top-left corner.
+            Some(saved) => {
+                let (x, y) = self.origin.unwrap_or((saved.x, saved.y));
+                overlay.set_placement(Some(OverlayPlacement::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }));
+            }
+            // In its default corner it stays against the screen's edges, so its origin shifts
+            // without the player having moved it.
+            None => self.resized_in_corner = true,
+        }
+    }
+
+    /// The view read the system's text size, which only it can.
+    fn system_text_scale_is(&mut self, scale: f32) {
+        if self.system_text_scale != scale {
+            self.system_text_scale = scale;
+            self.fit_window();
+        }
     }
 
     fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
@@ -552,13 +627,18 @@ impl Overlay {
 
     /// Remembers where the player dragged the overlay, once it has stopped moving.
     fn moved_to(&mut self, x: f32, y: f32) {
-        if self.origin == Some((x, y)) {
+        // Within half a point it's the same place: a zoomed panel's origin is worked back
+        // from its padding, which doesn't come out exact.
+        let here =
+            |(from_x, from_y): (f32, f32)| (from_x - x).abs() < 0.5 && (from_y - y).abs() < 0.5;
+        if self.origin.is_some_and(here) {
             return;
         }
-        // The first report is where the overlay opened, not a move.
-        let opened = self.origin.is_none();
+        // The first report is where the overlay opened, and the first after a resize in the
+        // default corner is where that put it. Neither is a move.
+        let placed = self.origin.is_none() || std::mem::take(&mut self.resized_in_corner);
         self.origin = Some((x, y));
-        if opened {
+        if placed {
             return;
         }
         self.moved_at = Instant::now();
@@ -927,19 +1007,25 @@ fn session_view(
         .child(composer)
 }
 
-fn view(overlay: &Overlay, _: &mut Cx<Overlay>) -> El {
+fn view(overlay: &Overlay, cx: &mut Cx<Overlay>) -> El {
     let hub = &overlay.hub;
-    let (theme, opacity, ask, ask_deep, ready) = {
+    let (theme, opacity, text_size, ask, ask_deep, ready) = {
         let state = hub.state();
         let config = &state.config;
         (
             themes::find(&config.overlay.theme),
             config.overlay.opacity(),
+            config.overlay.text_size,
             hotkeys::keycaps(&config.hotkeys.ask),
             hotkeys::keycaps(&config.hotkeys.ask_deep),
             config.fast_model.is_some() || config.deep_model.is_some(),
         )
     };
+    // Everything below is laid out at the normal size and drawn this much larger, as a
+    // browser zooms a page; `Overlay::fit_window` sizes the window to match.
+    let system_text_scale = cx.system_text_scale();
+    let zoom = zoom_for(text_size, system_text_scale);
+    cx.zoom(zoom);
     let k = theme.kit();
     let k = &*k;
     let tier = match &overlay.status {
@@ -1068,9 +1154,10 @@ fn view(overlay: &Overlay, _: &mut Cx<Overlay>) -> El {
         .fill(theme.background(opacity))
         .border(1.0, theme.border())
         .shadow(8.0, 24.0, rune::Color::BLACK.alpha(0.35))
-        .on_screen_layout(|overlay: &mut Overlay, [x, y, _, _]| {
-            // The panel sits one padding inside the window.
-            overlay.moved_to(x - PADDING, y - PADDING)
+        .on_screen_layout(move |overlay: &mut Overlay, [x, y, _, _]| {
+            overlay.system_text_scale_is(system_text_scale);
+            // The panel sits one padding inside the window, and the padding is zoomed too.
+            overlay.moved_to(x - PADDING * zoom, y - PADDING * zoom)
         })
         .child(header)
         .child(body);
@@ -1131,10 +1218,18 @@ fn on_focus(overlay: &mut Overlay, focused: bool, _: &mut Tx) {
 /// corner of the primary display, above the game and without taking its focus. While idle it
 /// lets clicks through to the game.
 pub fn configure(hub: &Hub) -> ConfiguredOverlay<Overlay> {
-    let saved = hub.state().config.overlay.position;
+    let (saved, text_size) = {
+        let state = hub.state();
+        (
+            state.config.overlay.position,
+            state.config.overlay.text_size,
+        )
+    };
+    // The system's text size isn't known until the overlay is drawn; it's resized then.
+    let size = window_size(zoom_for(text_size, 1.0));
     OverlaySpec {
         name: "Cue",
-        size: SIZE,
+        size,
         edge: ScreenEdge::Top,
         margin: MARGIN,
         align: Align::End,
@@ -1143,7 +1238,7 @@ pub fn configure(hub: &Hub) -> ConfiguredOverlay<Overlay> {
         view,
     }
     .options(OverlayOptions {
-        placement: saved.map(placement_at),
+        placement: saved.map(|position| placement_at(position, size)),
         // The overlay takes the keyboard when asked to, never by just being shown.
         keys: KeyPolicy::OnDemand,
         input: OverlayInput::None,
@@ -1154,12 +1249,12 @@ pub fn configure(hub: &Hub) -> ConfiguredOverlay<Overlay> {
     .on_availability(on_availability)
 }
 
-fn placement_at(position: OverlayPosition) -> OverlayPlacement {
+fn placement_at(position: OverlayPosition, (width, height): (f32, f32)) -> OverlayPlacement {
     OverlayPlacement::Rect {
         x: position.x,
         y: position.y,
-        width: SIZE.0,
-        height: SIZE.1,
+        width,
+        height,
     }
 }
 
@@ -1293,10 +1388,10 @@ fn stream_answer(
 /// snapshotted: `cue --window overlay-preview --snap overlay.png [--scene idle]`.
 #[cfg(debug_assertions)]
 pub mod preview {
-    use cue_core::{Capture, Conversation, EncodedFrame, Role, Tier};
+    use cue_core::{Capture, Conversation, EncodedFrame, Role, TextSize, Tier};
     use rune::{AppSpec, Cx, El, Pixels, WindowOptions, WindowSpec, el};
 
-    use super::{Note, Overlay, Pending, SIZE, Session, Status, THUMBNAIL};
+    use super::{Note, Overlay, Pending, SIZE, Session, Status, THUMBNAIL, ZOOM, window_size};
     use crate::app_state::{AppState, Hub};
 
     pub const WINDOW_KEY: &str = "overlay-preview";
@@ -1363,13 +1458,15 @@ pub mod preview {
         sample(Hub::new(AppState::in_memory()))
     }
 
-    /// The overlay's own view over a mid-grey backdrop, standing in for the game.
+    /// The overlay's own view over a mid-grey backdrop, standing in for the game. The view
+    /// zooms itself, so it gets the overlay's width at the normal size, in a window with
+    /// room for the largest zoom.
     fn view(overlay: &Overlay, cx: &mut Cx<Overlay>) -> El {
         el().key("backdrop")
             .w_full()
             .h_full()
             .fill(crate::themes::rgb(0x5a6068))
-            .child(super::view(overlay, cx))
+            .child(el().key("window").w(SIZE.0).child(super::view(overlay, cx)))
     }
 
     pub fn window() -> WindowSpec<Overlay> {
@@ -1414,6 +1511,12 @@ pub mod preview {
                         session.pending = None;
                     }
                 }),
+                ("extra-large", |overlay: &mut Overlay| {
+                    overlay.hub.state().config.overlay.text_size = TextSize::ExtraLarge
+                }),
+                ("small", |overlay: &mut Overlay| {
+                    overlay.hub.state().config.overlay.text_size = TextSize::Small
+                }),
                 ("error", |overlay: &mut Overlay| {
                     if let Status::Session(session) = &mut overlay.status {
                         session.pending = None;
@@ -1425,11 +1528,57 @@ pub mod preview {
                     }
                 }),
             ],
-            ..AppSpec::new("Overlay preview", SIZE, detached, view)
+            ..AppSpec::new("Overlay preview", window_size(*ZOOM.end()), detached, view)
         };
         WindowSpec::new(WINDOW_KEY, spec).options(WindowOptions {
             visible: false,
             ..WindowOptions::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::AppState;
+
+    #[test]
+    fn zoom_is_the_text_size_on_top_of_the_systems() {
+        assert_eq!(zoom_for(TextSize::Normal, 1.0), 1.0);
+        assert_eq!(zoom_for(TextSize::Large, 1.0), 1.15);
+        assert!((zoom_for(TextSize::Small, 1.25) - 1.125).abs() < 1e-6);
+        // Windows offers up to 225%, which no display has room for.
+        assert_eq!(zoom_for(TextSize::ExtraLarge, 2.25), *ZOOM.end());
+        assert_eq!(zoom_for(TextSize::Small, 0.5), *ZOOM.start());
+        assert_eq!(zoom_for(TextSize::Normal, f32::NAN), 1.0);
+        assert_eq!(zoom_for(TextSize::Large, 0.0), 1.15);
+    }
+
+    #[test]
+    fn the_window_grows_with_the_zoom() {
+        assert_eq!(window_size(1.0), SIZE);
+        assert_eq!(window_size(1.5), (630.0, 900.0));
+    }
+
+    #[test]
+    fn a_resize_in_the_default_corner_is_not_a_move() {
+        let mut overlay = Overlay::new(Hub::new(AppState::in_memory()));
+        overlay.moved_to(1000.0, 24.0);
+        assert_eq!(overlay.origin, Some((1000.0, 24.0)), "where it opened");
+
+        overlay.resized_in_corner = true;
+        // The zoom changes a frame before the window does: the same place, less exactly.
+        overlay.moved_to(1000.2, 24.0);
+        assert!(overlay.resized_in_corner);
+        assert_eq!(overlay.origin, Some((1000.0, 24.0)));
+
+        // The wider window keeps its right edge, so its origin shifts left.
+        overlay.moved_to(937.0, 24.0);
+        assert!(!overlay.resized_in_corner);
+        assert_eq!(overlay.origin, Some((937.0, 24.0)));
+        assert!(
+            !overlay.saving_position,
+            "nothing to save: the player moved nothing"
+        );
     }
 }

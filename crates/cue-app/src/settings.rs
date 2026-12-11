@@ -8,8 +8,8 @@ use cue_core::providers;
 use cue_core::search::SearxNg;
 use cue_core::update::{self, Release};
 use cue_core::{
-    Config, Effort, Hotkeys, ModelInfo, OverlaySettings, ProviderAccount, ProviderKind, Tier,
-    UpdateSettings, WebSearchMode, recommend, secrets,
+    Config, Effort, Hotkeys, ModelInfo, OverlaySettings, ProviderAccount, ProviderKind, TextSize,
+    Tier, UpdateSettings, WebSearchMode, recommend, secrets,
 };
 use rune::{
     Anim, AppSpec, Color, Cursor, Cx, El, Icon, ScrollSpec, Shortcut, ShortcutError, TextEdit,
@@ -470,6 +470,13 @@ impl Settings {
             self.save_now();
         }
         self.hub.overlay().update(|_, _| {});
+    }
+
+    fn set_text_size(&mut self, size: TextSize) {
+        self.hub.state().config.overlay.text_size = size;
+        self.save_now();
+        // The overlay's view zooms by itself; its window has to be told to make room.
+        self.hub.overlay().update(|overlay, _| overlay.fit_window());
     }
 
     /// Answers a shortcut recorder: registers the new keys for `press` and saves them, or says
@@ -1493,15 +1500,22 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
 
 /// A small copy of the overlay over a stand-in for a game, so a theme and its opacity can
 /// be judged without leaving the window.
-fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32) -> El {
-    let bar =
-        |key: &str, width: f32, color: Color| el().key(key).w(width).h(6.0).radius(3.0).fill(color);
+/// `scale` is the text size setting's, so the mock panel grows and shrinks as the real one does.
+fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32, scale: f32) -> El {
+    let s = |points: f32| points * scale;
+    let bar = |key: &str, width: f32, color: Color| {
+        el().key(key)
+            .w(s(width))
+            .h(s(6.0))
+            .radius(s(3.0))
+            .fill(color)
+    };
     let panel = col()
         .key("mock-panel")
-        .w(210.0)
-        .padding(10.0)
-        .gap(8.0)
-        .radius(9.0)
+        .w(s(210.0))
+        .padding(s(10.0))
+        .gap(s(8.0))
+        .radius(s(9.0))
         .fill(theme.background(opacity))
         .border(1.0, theme.border())
         .shadow(6.0, 16.0, Color::BLACK.alpha(0.3))
@@ -1513,24 +1527,24 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32) -> El {
                 .items_center()
                 .child(
                     text("Cue")
-                        .font(rune::TextStyle::new(11.0, 600.0))
+                        .font(rune::TextStyle::new(s(11.0), 600.0))
                         .color(theme.text()),
                 )
                 .child(
                     text("fast")
-                        .font(rune::TextStyle::new(9.5, 400.0))
+                        .font(rune::TextStyle::new(s(9.5), 400.0))
                         .color(theme.muted()),
                 ),
         )
         .child(
             row().key("mock-question").w_full().justify_end().child(
-                el().px(8.0)
-                    .py(4.0)
-                    .radius(8.0)
+                el().px(s(8.0))
+                    .py(s(4.0))
+                    .radius(s(8.0))
                     .fill(theme.accent().alpha(0.2))
                     .child(
                         text("How do I beat this boss?")
-                            .font(rune::TextStyle::new(10.0, 400.0))
+                            .font(rune::TextStyle::new(s(10.0), 400.0))
                             .color(theme.text()),
                     ),
             ),
@@ -1538,7 +1552,7 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32) -> El {
         .child(
             col()
                 .key("mock-answer")
-                .gap(5.0)
+                .gap(s(5.0))
                 .child(bar("line-1", 176.0, theme.text().alpha(0.85)))
                 .child(bar("line-2", 150.0, theme.text().alpha(0.85)))
                 .child(bar("line-3", 96.0, theme.accent())),
@@ -1546,8 +1560,8 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32) -> El {
         .child(
             el().key("mock-input")
                 .w_full()
-                .h(22.0)
-                .radius(6.0)
+                .h(s(22.0))
+                .radius(s(6.0))
                 .fill(theme.text().alpha(0.07))
                 .border(1.0, theme.border()),
         );
@@ -1555,7 +1569,8 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32) -> El {
     // game a given opacity lets through.
     el().key("preview")
         .w_full()
-        .h(176.0)
+        // Tall enough for the panel at the largest text size.
+        .h(200.0)
         .radius(10.0)
         .clip_rounded(10.0)
         .border(1.0, k.c.border_muted)
@@ -1591,6 +1606,20 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32) -> El {
                 .items_start()
                 .child(panel),
         )
+}
+
+fn text_size_control(k: &Kit, current: TextSize) -> El {
+    let labels = TextSize::ALL.map(TextSize::label);
+    let selected = TextSize::ALL.iter().position(|size| *size == current);
+    SegmentedControl::new(&labels, selected)
+        .label("Overlay text size")
+        .fit()
+        .on_pick(|settings: &mut Settings, index, _| {
+            if let Some(size) = TextSize::ALL.get(index) {
+                settings.set_text_size(*size);
+            }
+        })
+        .build(k)
 }
 
 fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
@@ -1657,6 +1686,17 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
                     })
                     .build(k),
             ),
+            ui::stacked(
+                k,
+                "text-size-row",
+                "Text size",
+                Some(
+                    "Scales the whole panel along with its text, on top of your system's \
+                     text size."
+                        .to_owned(),
+                ),
+                text_size_control(k, overlay.text_size),
+            ),
         ],
     );
     let behaviour = ui::card(
@@ -1703,7 +1743,7 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
             "The panel that floats over your game. Drag it by its header to move it; Cue \
              remembers where you leave it.",
         ),
-        overlay_preview(k, current, overlay.opacity()),
+        overlay_preview(k, current, overlay.opacity(), overlay.text_size.scale()),
         ui::group(k, "look-group", "Look", look),
         ui::group(k, "behaviour-group", "Behaviour", behaviour),
     ]

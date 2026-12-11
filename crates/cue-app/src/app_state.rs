@@ -140,6 +140,12 @@ impl Hub {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Whether the windows can be reached. They can't in a headless snapshot, which draws
+    /// one window by itself.
+    pub fn is_connected(&self) -> bool {
+        self.handles.get().is_some()
+    }
+
     fn handles(&self) -> &Handles {
         self.handles
             .get()
