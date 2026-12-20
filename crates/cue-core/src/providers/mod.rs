@@ -56,7 +56,10 @@ pub enum StopReason {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// Every input token, whether or not the provider read it from its prompt cache.
     pub input_tokens: u64,
+    /// The part of `input_tokens` read from the prompt cache, billed at a fraction of the rest.
+    pub cached_input_tokens: u64,
     pub output_tokens: u64,
     /// Web searches made for the answer, by the provider or through Cue's search tool.
     pub web_searches: u32,
@@ -65,6 +68,7 @@ pub struct Usage {
 impl Usage {
     fn add(&mut self, other: Usage) {
         self.input_tokens += other.input_tokens;
+        self.cached_input_tokens += other.cached_input_tokens;
         self.output_tokens += other.output_tokens;
         self.web_searches += other.web_searches;
     }

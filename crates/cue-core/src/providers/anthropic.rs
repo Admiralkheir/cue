@@ -168,6 +168,10 @@ impl Anthropic {
             "stream": true,
             "system": answer::system_prompt(&conversation.system, tools.is_some()),
             "messages": messages,
+            // The screenshot and system prompt go out again with every follow-up and every
+            // search round. This caches everything up to the newest block, so those rounds
+            // read it back for a fraction of the price.
+            "cache_control": { "type": "ephemeral" },
         });
         if let Some(tools) = tools {
             body["tools"] = tools;
@@ -296,6 +300,18 @@ impl Provider for Anthropic {
     }
 }
 
+/// Input counts, if `usage` has them. Anthropic counts cached tokens apart from the rest,
+/// so they're added back in for the total.
+fn read_input(usage: &Value, into: &mut Usage) {
+    let Some(uncached) = usage["input_tokens"].as_u64() else {
+        return;
+    };
+    let read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let written = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    into.input_tokens = uncached + read + written;
+    into.cached_input_tokens = read;
+}
+
 enum Stop {
     Done(StopReason),
     /// The provider's own tool loop paused and wants the turn sent back.
@@ -325,11 +341,7 @@ fn read_stream(
         let Some(data) = data? else { break };
         let index = data["index"].as_u64().unwrap_or(0) as usize;
         match data["type"].as_str() {
-            Some("message_start") => {
-                usage.input_tokens = data["message"]["usage"]["input_tokens"]
-                    .as_u64()
-                    .unwrap_or(0);
-            }
+            Some("message_start") => read_input(&data["message"]["usage"], &mut usage),
             Some("content_block_start") => {
                 if blocks.len() <= index {
                     blocks.resize(index + 1, Value::Null);
@@ -399,9 +411,7 @@ fn read_stream(
                     usage.output_tokens = output;
                 }
                 // With server tools the final count includes the search results.
-                if let Some(input) = delta_usage["input_tokens"].as_u64() {
-                    usage.input_tokens = input;
-                }
+                read_input(delta_usage, &mut usage);
                 if let Some(searches) =
                     delta_usage["server_tool_use"]["web_search_requests"].as_u64()
                 {
@@ -546,7 +556,7 @@ mod tests {
         let server = MockServer::start(vec![
             Reply::json(200, MODEL_WITH_EFFORT),
             sse(&[
-                r#"{"type":"message_start","message":{"usage":{"input_tokens":2900}}}"#,
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":380,"cache_read_input_tokens":2500}}}"#,
                 r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
                 r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
                 r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Take the "}}"#,
@@ -567,6 +577,7 @@ mod tests {
                 stop: StopReason::EndTurn,
                 usage: Usage {
                     input_tokens: 2900,
+                    cached_input_tokens: 2500,
                     output_tokens: 42,
                     web_searches: 0,
                 }
@@ -579,6 +590,7 @@ mod tests {
         assert_eq!(body["output_config"]["effort"], "low");
         assert_eq!(body["max_tokens"], 4096);
         assert_eq!(body["stream"], true);
+        assert_eq!(body["cache_control"], json!({ "type": "ephemeral" }));
         assert!(body.get("tools").is_none());
         assert_eq!(requests[1].header("x-opencode-session"), None);
         assert_eq!(body["system"], "be brief");
@@ -648,10 +660,10 @@ mod tests {
                 r#"{"type":"content_block_stop","index":0}"#,
                 r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}}"#,
                 r#"{"type":"content_block_stop","index":1}"#,
-                r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"input_tokens":5000,"output_tokens":20,"server_tool_use":{"web_search_requests":1}}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"input_tokens":5000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":20,"server_tool_use":{"web_search_requests":1}}}"#,
             ]),
             sse(&[
-                r#"{"type":"message_start","message":{"usage":{"input_tokens":5100}}}"#,
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":2100,"cache_read_input_tokens":3000}}}"#,
                 r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
                 r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Ride "}}"#,
                 r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://a"}}}"#,
@@ -673,6 +685,7 @@ mod tests {
             result.unwrap().usage,
             Usage {
                 input_tokens: 10_100,
+                cached_input_tokens: 3000,
                 output_tokens: 50,
                 web_searches: 1,
             }

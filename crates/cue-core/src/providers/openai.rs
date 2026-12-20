@@ -20,7 +20,8 @@ impl OpenAi {
             .trim_end_matches('/')
             .to_owned();
         Self {
-            responses: Responses::new(format!("{base_url}/responses"), api_key.clone()),
+            responses: Responses::new(format!("{base_url}/responses"), api_key.clone())
+                .with_prompt_cache_key(),
             base_url,
             api_key,
             agent: http::agent(),
