@@ -524,8 +524,12 @@ impl Overlay {
                         1 => " · 1 web search".to_owned(),
                         count => format!(" · {count} web searches"),
                     };
+                    let cached = match usage.cached_input_tokens {
+                        0 => String::new(),
+                        count => format!(" ({count} cached)"),
+                    };
                     Some(Note::Info(format!(
-                        "{label} · {} in / {} out tokens{searches}",
+                        "{label} · {} in{cached} / {} out tokens{searches}",
                         usage.input_tokens, usage.output_tokens
                     )))
                 }
@@ -1353,6 +1357,7 @@ fn request_answer(
             model,
             stop = ?completion.stop,
             input_tokens = completion.usage.input_tokens,
+            cached_input_tokens = completion.usage.cached_input_tokens,
             output_tokens = completion.usage.output_tokens,
             web_searches = completion.usage.web_searches,
             elapsed_ms,
