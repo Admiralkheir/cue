@@ -64,5 +64,7 @@ Rune upgrade instructions.
 
 ## Agent Instructions
 
-Start code discovery with `search_graph`. Check all evidence paths with
-`check_index_coverage` and read any flagged source ranges directly.
+If the codebase-memory MCP server is installed, start code discovery with its
+`search_graph` tool, check all evidence paths with `check_index_coverage`, and
+read any flagged source ranges directly. Otherwise, search and read the source
+as usual.
