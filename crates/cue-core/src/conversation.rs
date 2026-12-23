@@ -1,7 +1,8 @@
-//! A question about one capture, plus its follow-ups.
+//! A conversation with one current screenshot, replaced only on explicit refresh.
 
 use crate::capture::{Capture, EncodedFrame};
-use crate::games::GameProfile;
+use crate::config::{AnswerLanguage, Language};
+use crate::games::{GameProfile, is_dota_app};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -15,13 +16,15 @@ pub struct Turn {
     pub text: String,
 }
 
-/// The screenshot goes with the first user turn; follow-ups reuse it.
+/// Keep the textual history, but only the latest screenshot goes on the wire.
 #[derive(Debug, Clone)]
 pub struct Conversation {
     /// Stable for the whole conversation; gateways use it for routing and caching.
     pub id: String,
     pub system: String,
     pub image: Option<EncodedFrame>,
+    /// Index of the first question about this frame, including one not yet submitted.
+    pub image_turn: usize,
     pub turns: Vec<Turn>,
 }
 
@@ -32,13 +35,45 @@ impl Conversation {
             id: crate::unique_id("conversation"),
             system: system_prompt(&capture.app_name, &capture.title, game),
             image: Some(capture.frame.clone()),
+            image_turn: 0,
             turns: Vec::new(),
         }
+    }
+
+    pub fn replace_image(&mut self, frame: EncodedFrame) {
+        self.image = Some(frame);
+        self.image_turn = self.turns.len();
+    }
+
+    pub fn turns_with_image(&self) -> impl Iterator<Item = (&Turn, Option<&EncodedFrame>)> {
+        self.turns.iter().enumerate().map(|(index, turn)| {
+            let image = self
+                .image
+                .as_ref()
+                .filter(|_| index == self.image_turn && turn.role == Role::User);
+            (turn, image)
+        })
     }
 
     /// Picks up profile changes made since the capture, like new notes.
     pub fn refresh_game(&mut self, capture: &Capture, game: Option<&GameProfile>) {
         self.system = system_prompt(&capture.app_name, &capture.title, game);
+        if self.image_turn > 0 {
+            self.system.push_str("\n\nThe player refreshed the screenshot. Earlier messages describe a previous view. Use the latest image for the current game state.");
+        }
+    }
+
+    /// Apply the current preference after refreshing the profile for this turn.
+    pub fn apply_language(&mut self, language: AnswerLanguage) {
+        let instruction = match language {
+            AnswerLanguage::Auto => return,
+            AnswerLanguage::English => "Answer in English.",
+            AnswerLanguage::Turkish => "Answer in Turkish.",
+        };
+        self.system.push_str("\n\n");
+        self.system.push_str(instruction);
+        self.system
+            .push_str(" Keep names of on-screen controls and items as displayed in the game.");
     }
 
     pub fn push(&mut self, role: Role, text: impl Into<String>) {
@@ -72,6 +107,58 @@ fn system_prompt(app_name: &str, title: &str, game: Option<&GameProfile>) -> Str
          guessing, and if the screenshot doesn't show enough to answer, say what you can see \
          and what you'd need."
     );
+    prompt.push_str(
+        "\n\nFor tactical decisions in English or Turkish, answer with a short action plan \
+         and nothing before or after it. Each step is one line that starts with its label in \
+         bold. In English:\n\
+         **Now** ...\n**Next** ...\n**Risk** ...\n\
+         In Turkish:\n\
+         **Şimdi** ...\n**Sonra** ...\n**Risk** ...\n\
+         Keep the asterisks and the line breaks. Replace the dots with one brief, actionable \
+         sentence, and leave out the Risk line if there is no real risk. For direct factual \
+         questions or other languages use a natural answer.",
+    );
+    if is_dota_app(app_name) {
+        prompt.push_str(
+            "\n\nDota 2 coaching: distinguish the menu, draft, shop, live match and post-match \
+             scoreboard. For results, report visible facts and retrospective advice only. \
+             Locate the requested team first, then count cards from its left edge. Read the \
+             hero label, gold, K/D/A and lane from that same card. Mark unclear fields as \
+             unknown. Never infer the hero from a portrait alone or assume which player is \
+             the user. In a live match, base the first move on a visible cue such as lane position, \
+             inventory, health, mana or a minimap icon. Explain what would trigger the next \
+             move and a concrete reason to back off. For item choices check visible inventory, \
+             gold and threats. For fights consider allies, vision, positioning and escape. \
+             Never invent hidden enemy positions, cooldowns, ward locations, patch numbers \
+             or objective timers. If the relevant HUD is cropped or unclear, name the missing \
+             detail and give conditional advice. On a menu, ask for a match screenshot when \
+             the question needs live information.",
+        );
+    }
+    if let Some(dota) = game.and_then(GameProfile::dota_profile) {
+        prompt.push_str(
+            "\n\nUse these Dota 2 preferences to tailor advice when relevant. They describe \
+             the player's usual choices. Use the current screenshot and question for the \
+             current match if they differ.\n<dota_profile>\n",
+        );
+        if let Some(role) = dota.role {
+            prompt.push_str("Preferred role: ");
+            prompt.push_str(role.label(Language::English));
+            prompt.push('\n');
+        }
+        let hero = dota.hero.trim();
+        if !hero.is_empty() {
+            prompt.push_str("Preferred hero: ");
+            prompt.push_str(hero);
+            prompt.push('\n');
+        }
+        if let Some(play_style) = dota.play_style {
+            prompt.push_str("Preferred play style: ");
+            prompt.push_str(play_style.label(Language::English));
+            prompt.push('\n');
+        }
+        prompt.push_str("</dota_profile>");
+    }
     if let Some(notes) = game
         .map(|game| game.notes.trim())
         .filter(|notes| !notes.is_empty())
@@ -89,6 +176,98 @@ fn system_prompt(app_name: &str, title: &str, game: Option<&GameProfile>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::games::{DotaPlayStyle, DotaProfile, DotaRole};
+
+    #[test]
+    fn dota_coaching_uses_the_captured_app_even_without_a_saved_profile() {
+        for app in ["Dota 2", "dota2", "DOTA2.EXE"] {
+            let prompt = system_prompt(app, "", None);
+            assert!(prompt.contains("Dota 2 coaching"));
+            assert!(prompt.contains("post-match scoreboard"));
+            assert!(prompt.contains("from that same card"));
+            assert!(prompt.contains("hidden enemy positions"));
+            assert!(prompt.contains("**Şimdi**"));
+            assert!(!prompt.contains("<dota_profile>"));
+        }
+        let other = system_prompt("Browser", "Dota 2", None);
+        assert!(!other.contains("Dota 2 coaching"));
+    }
+
+    #[test]
+    fn a_refresh_moves_the_only_image_to_the_next_question_even_after_retry() {
+        let frame = |byte| EncodedFrame {
+            width: 1,
+            height: 1,
+            jpeg: vec![byte],
+        };
+        let capture = Capture {
+            source: None,
+            app_name: "Game".into(),
+            title: "Game".into(),
+            source_width: 1,
+            source_height: 1,
+            frame: frame(1),
+        };
+        let mut chat = Conversation::about(&capture, None);
+        chat.push(Role::User, "Where?");
+        chat.push(Role::Assistant, "Left");
+        chat.replace_image(frame(2));
+        chat.refresh_game(&capture, None);
+        assert!(chat.system.contains("previous view"));
+        assert!(chat.turns_with_image().all(|(_, image)| image.is_none()));
+        chat.push(Role::User, "Retry");
+        chat.turns.pop();
+        chat.push(Role::User, "Now?");
+        chat.push(Role::Assistant, "Right");
+        chat.push(Role::User, "Why?");
+        let attached: Vec<_> = chat
+            .turns_with_image()
+            .filter_map(|(turn, image)| image.map(|image| (turn.text.as_str(), image.jpeg[0])))
+            .collect();
+        assert_eq!(attached, [("Now?", 2)]);
+    }
+
+    #[test]
+    fn changing_language_between_turns_preserves_the_profile_and_conversation() {
+        let capture = Capture {
+            source: None,
+            app_name: "dota2".into(),
+            title: String::new(),
+            source_width: 1,
+            source_height: 1,
+            frame: EncodedFrame {
+                width: 1,
+                height: 1,
+                jpeg: vec![1],
+            },
+        };
+        let mut game = GameProfile::for_window("dota2", "");
+        game.notes = "No spoilers".into();
+        game.dota = Some(DotaProfile {
+            role: Some(DotaRole::HardSupport),
+            hero: "Crystal Maiden".into(),
+            play_style: Some(DotaPlayStyle::Cautious),
+        });
+        let mut chat = Conversation::about(&capture, Some(&game));
+        let original = chat.system.clone();
+        chat.apply_language(AnswerLanguage::Auto);
+        assert_eq!(chat.system, original);
+        chat.apply_language(AnswerLanguage::Turkish);
+        assert!(chat.system.contains("Answer in Turkish"));
+        chat.push(Role::User, "Where?");
+        chat.refresh_game(&capture, Some(&game));
+        chat.apply_language(AnswerLanguage::English);
+        assert!(chat.system.contains("Answer in English"));
+        assert!(!chat.system.contains("Answer in Turkish"));
+        assert!(chat.system.contains("No spoilers"));
+        assert!(
+            chat.system
+                .contains("Preferred role: Hard support (position 5)")
+        );
+        assert!(chat.system.contains("Preferred hero: Crystal Maiden"));
+        assert!(chat.system.contains("Preferred play style: Cautious"));
+        assert_eq!(chat.turns.len(), 1);
+    }
 
     #[test]
     fn system_prompt_names_the_game_window() {

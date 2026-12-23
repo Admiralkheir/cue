@@ -7,6 +7,7 @@ use std::rc::Rc;
 use rune::Color;
 use rune_kit::{Kit, PaletteSeed};
 
+#[derive(Clone, Copy)]
 pub struct OverlayTheme {
     pub id: &'static str,
     pub name: &'static str,
@@ -95,6 +96,33 @@ pub fn rgb(hex: u32) -> Color {
 }
 
 impl OverlayTheme {
+    pub fn with_accent(mut self, id: &str) -> Self {
+        self.accent = match id {
+            "sky" => 0x74caff,
+            "mint" => 0x72e1ae,
+            "gold" => 0xffce70,
+            "rose" => 0xff9ab1,
+            "lilac" => 0xc6a6ff,
+            _ => self.accent,
+        };
+        self
+    }
+
+    pub fn label(&self) -> &'static str {
+        crate::i18n::tr(
+            self.name,
+            match self.id {
+                "midnight" => "Gece yarısı",
+                "graphite" => "Grafit",
+                "ocean" => "Okyanus",
+                "forest" => "Orman",
+                "ember" => "Kor",
+                "high-contrast" => "Yüksek kontrast",
+                _ => self.name,
+            },
+        )
+    }
+
     pub fn background(&self, opacity: f32) -> Color {
         rgb(self.background).alpha(opacity.clamp(0.0, 1.0))
     }
@@ -128,12 +156,13 @@ impl OverlayTheme {
     ///
     /// Deriving them takes a while, and a view runs on every change, so each theme's are
     /// made once per thread.
-    pub fn kit(&'static self) -> Rc<Kit> {
+    pub fn kit(&self) -> Rc<Kit> {
+        type PaletteCache = HashMap<(&'static str, u32), Rc<Kit>>;
         thread_local! {
-            static KITS: RefCell<HashMap<&'static str, Rc<Kit>>> = RefCell::default();
+            static KITS: RefCell<PaletteCache> = RefCell::default();
         }
         KITS.with_borrow_mut(|kits| {
-            kits.entry(self.id)
+            kits.entry((self.id, self.accent))
                 .or_insert_with(|| {
                     let mut kit = Kit::from_palette(PaletteSeed {
                         bg: rgb(self.background),
@@ -159,6 +188,16 @@ pub fn window_kit() -> Rc<Kit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_accents_do_not_change_the_base_or_share_the_wrong_palette() {
+        let base = find("forest");
+        let altered = base.with_accent("rose");
+        assert_ne!(base.accent, altered.accent);
+        assert_eq!(base.accent, base.with_accent("unknown").accent);
+        assert!(!Rc::ptr_eq(&base.kit(), &altered.kit()));
+        assert!(Rc::ptr_eq(&altered.kit(), &base.with_accent("rose").kit()));
+    }
 
     #[test]
     fn unknown_ids_get_the_default_theme() {

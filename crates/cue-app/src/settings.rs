@@ -1,5 +1,8 @@
-//! The settings window: a sidebar of pages for provider keys, models, game profiles, the
-//! overlay's look, shortcuts and updates.
+//! The settings window: provider accounts, models, game profiles, the overlay, shortcuts,
+//! session usage and updates.
+
+mod history;
+mod usage;
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,8 +11,8 @@ use cue_core::providers;
 use cue_core::search::SearxNg;
 use cue_core::update::{self, Release};
 use cue_core::{
-    Config, Effort, Hotkeys, ModelInfo, OverlaySettings, ProviderAccount, ProviderKind, TextSize,
-    Tier, UpdateSettings, WebSearchMode, recommend, secrets,
+    AnswerLanguage, Config, Effort, Hotkeys, Language, ModelInfo, OverlaySettings, ProviderAccount,
+    ProviderKind, TextSize, Tier, UpdateSettings, WebSearchMode, recommend, secrets,
 };
 use rune::{
     Anim, AppSpec, Color, Cursor, Cx, El, Icon, ScrollSpec, Shortcut, ShortcutError, TextEdit,
@@ -18,11 +21,12 @@ use rune::{
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, IconButton, Kit, SegmentedControl, Select,
     SelectAppearance, SelectOption, SelectState, ShortcutRecorder, ShortcutRecorderState, Slider,
-    Spinner, Switch, TextInput, glyphs, shortcut_error_message,
+    Spinner, Switch, TextInput, glyphs,
 };
 
 use crate::app_state::{AppState, Hub};
 use crate::hotkeys::{self, HotkeyService, Press};
+use crate::i18n::{account_label, provider_label, set_language, text_size_label, tr};
 use crate::themes::{self, OverlayTheme, THEMES};
 use crate::ui::{self, BODY, HEADING, Notice, SMALL};
 use crate::updates::{self, UpdateStatus};
@@ -31,7 +35,6 @@ use crate::{game_editor, model_picker, overlay};
 const BUG_REPORT_URL: &str =
     "https://github.com/Admiralkheir/cue/issues/new?template=bug_report.yml";
 const RELEASES_URL: &str = "https://github.com/Admiralkheir/cue/releases/latest";
-const MODEL_PLACEHOLDER: &str = "Pick a model";
 /// How long a notice that only confirms something stays up.
 const NOTICE_STAYS: Duration = Duration::from_secs(6);
 
@@ -42,19 +45,23 @@ pub enum Page {
     Providers,
     Models,
     Games,
+    History,
     Overlay,
     Shortcuts,
+    Usage,
     About,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 9] = [
         Page::Start,
         Page::Providers,
         Page::Models,
         Page::Games,
+        Page::History,
         Page::Overlay,
         Page::Shortcuts,
+        Page::Usage,
         Page::About,
     ];
 
@@ -65,21 +72,25 @@ impl Page {
             Page::Providers => "providers",
             Page::Models => "models",
             Page::Games => "games",
+            Page::History => "history",
             Page::Overlay => "overlay",
             Page::Shortcuts => "shortcuts",
+            Page::Usage => "usage",
             Page::About => "about",
         }
     }
 
     fn title(self) -> &'static str {
         match self {
-            Page::Start => "Get started",
-            Page::Providers => "Providers",
-            Page::Models => "Models & answers",
-            Page::Games => "Games",
-            Page::Overlay => "Overlay",
-            Page::Shortcuts => "Shortcuts",
-            Page::About => "About",
+            Page::Start => tr("Home", "Ana sayfa"),
+            Page::Providers => tr("Providers", "Sağlayıcılar"),
+            Page::Models => tr("Models & answers", "Modeller ve yanıtlar"),
+            Page::Games => tr("Games", "Oyunlar"),
+            Page::History => tr("Saved chats", "Kayıtlı sohbetler"),
+            Page::Overlay => tr("Overlay", "Oyun paneli"),
+            Page::Shortcuts => tr("Shortcuts", "Kısayollar"),
+            Page::Usage => tr("Usage", "Kullanım"),
+            Page::About => tr("About", "Hakkında"),
         }
     }
 
@@ -89,8 +100,10 @@ impl Page {
             Page::Providers => &ui::KEY,
             Page::Models => &glyphs::SPARKLE,
             Page::Games => &ui::GAMEPAD,
+            Page::History => &history::HISTORY_ICON,
             Page::Overlay => &ui::PANEL,
             Page::Shortcuts => &glyphs::KEYBOARD,
+            Page::Usage => &usage::USAGE_ICON,
             Page::About => &glyphs::INFO,
         }
     }
@@ -115,6 +128,7 @@ const PRESSES: [Press; 3] = [Press::Ask(Tier::Fast), Press::Ask(Tier::Deep), Pre
 
 pub struct Settings {
     hub: Hub,
+    logo: Option<rune::Pixels>,
     /// `None` until the app runs: shortcuts can't be registered before that.
     hotkeys: Option<HotkeyService>,
     started: bool,
@@ -136,6 +150,8 @@ pub struct Settings {
     hotkey_problems: Vec<(Press, String)>,
     searxng_input: TextEdit,
     searxng_check: Option<SearxngCheck>,
+    usage_editor: usage::RateEditor,
+    history_view: history::HistoryView,
     /// The banner over the page, and its number, so a timer only clears the one it was for.
     notice: Option<(u64, Notice)>,
     notices: u64,
@@ -164,6 +180,12 @@ impl Settings {
         };
         Self {
             hub,
+            logo: image::load_from_memory(include_bytes!("../../../assets/cue.png"))
+                .ok()
+                .map(|image| {
+                    let small = image.thumbnail(96, 96).into_rgba8();
+                    rune::Pixels::from_rgba(small.width(), small.height(), small.into_raw())
+                }),
             hotkeys: None,
             started: false,
             page: Page::Start,
@@ -180,6 +202,8 @@ impl Settings {
             hotkey_problems: Vec::new(),
             searxng_input: TextEdit::new(searxng_url),
             searxng_check: None,
+            usage_editor: usage::RateEditor::default(),
+            history_view: Default::default(),
             notice: load_error.map(|error| (0, Notice::Error(error))),
             notices: 0,
         }
@@ -231,7 +255,11 @@ impl Settings {
             );
         } else {
             self.tell(Notice::Error(
-                "Some shortcuts couldn't be registered. Pick other keys under Shortcuts.".into(),
+                tr(
+                    "Some shortcuts couldn't be registered. Pick other keys under Shortcuts.",
+                    "Bazı kısayollar atanamadı. Kısayollar sayfasında başka tuşlar seçin.",
+                )
+                .into(),
             ));
         }
         self.hotkey_problems = failed;
@@ -266,11 +294,15 @@ impl Settings {
     fn save_now(&mut self) {
         let saved = self.hub.state().save();
         if let Err(err) = saved {
-            self.tell(Notice::Error(format!("Couldn't save settings: {err:#}")));
+            self.tell(Notice::Error(format!(
+                "{} {err:#}",
+                tr("Couldn't save settings.", "Ayarlar kaydedilemedi.")
+            )));
         }
     }
 
     fn go(&mut self, page: Page) {
+        self.history_view = Default::default();
         self.page = page;
         self.removing = None;
     }
@@ -281,10 +313,31 @@ impl Settings {
         let settings = self.hub.settings().clone();
         in_background("cue-list-models", move || {
             let id = account.id.clone();
-            let result: Result<Vec<ModelInfo>, String> = secrets::api_key(&account.id)
-                .map_err(|err| err.to_string())
-                .and_then(|key| providers::connect(&account, key).map_err(|err| err.to_string()))
-                .and_then(|provider| provider.list_models().map_err(|err| err.to_string()));
+            let key = if account.kind.needs_api_key() {
+                secrets::api_key(&account.id).map_err(|err| {
+                    tracing::warn!(account = %id, kind = "keychain", "couldn't list models");
+                    err.to_string()
+                })
+            } else {
+                Ok(None)
+            };
+            let result: Result<Vec<ModelInfo>, String> = key.and_then(|key| {
+                providers::connect(&account, key)
+                    .and_then(|provider| provider.list_models())
+                    .map_err(|err| {
+                        tracing::warn!(
+                            account = %id,
+                            kind = err.kind(),
+                            status = err.status(),
+                            "couldn't list models"
+                        );
+                        if account.kind == ProviderKind::Evren {
+                            crate::i18n::evren_error(&err)
+                        } else {
+                            err.to_string()
+                        }
+                    })
+            });
             settings.update(move |settings, tx| {
                 settings.models_listed(id, result);
                 // The spinner gives way to the count, and the setup steps tick over.
@@ -305,10 +358,7 @@ impl Settings {
                 self.hub.state().models.insert(id.clone(), models);
                 status
             }
-            Err(err) => {
-                tracing::warn!(account = %id, "couldn't list models: {err}");
-                ModelStatus::Failed(err)
-            }
+            Err(err) => ModelStatus::Failed(err),
         };
         self.model_status.insert(id, status);
         self.apply_recommendations();
@@ -350,14 +400,23 @@ impl Settings {
 
         self.tell(match saved {
             Ok(true) => Notice::Info(
-                "Cue picked the recommended fast model. None of your keys has a stronger model \
-                 that takes images, so deep answers use it too. Change either under Models."
-                    .into(),
+                tr(
+                    "Cue selected the recommended fast model for both shortcuts. You can change it under Models.",
+                    "Cue iki kısayol için de önerilen hızlı modeli seçti. Modeller sayfasından değiştirebilirsiniz.",
+                )
+                .into(),
             ),
             Ok(false) => Notice::Info(
-                "Cue picked the recommended models. Change them anytime under Models.".into(),
+                tr(
+                    "Cue selected the recommended models. You can change them under Models.",
+                    "Cue önerilen modelleri seçti. Modeller sayfasından değiştirebilirsiniz.",
+                )
+                .into(),
             ),
-            Err(err) => Notice::Error(format!("Couldn't save settings: {err:#}")),
+            Err(err) => Notice::Error(format!(
+                "{} {err:#}",
+                tr("Couldn't save settings.", "Ayarlar kaydedilemedi.")
+            )),
         });
     }
 
@@ -382,12 +441,26 @@ impl Settings {
             return;
         }
         let kind = self.new_kind;
-        let key = self.key_input.text.trim().to_owned();
+        if !kind.needs_api_key()
+            && self
+                .hub
+                .state()
+                .config
+                .accounts
+                .iter()
+                .any(|account| account.kind == kind)
+        {
+            return;
+        }
+        let key = self.key_input.text.trim();
         if kind.needs_api_key() && key.is_empty() {
-            self.tell(Notice::Error(format!(
-                "Paste your {} API key first.",
-                kind.display_name()
-            )));
+            self.tell(Notice::Error(
+                tr(
+                    "Paste your API key first.",
+                    "Önce API anahtarınızı yapıştırın.",
+                )
+                .into(),
+            ));
             return;
         }
 
@@ -400,14 +473,16 @@ impl Settings {
             label: None,
             base_url: None,
         };
+        if !kind.needs_api_key() {
+            self.account_added(account);
+            return;
+        }
+
+        let key = key.to_owned();
         self.adding_key = true;
         let settings = self.hub.settings().clone();
         in_background("cue-store-key", move || {
-            let stored = if key.is_empty() {
-                Ok(())
-            } else {
-                secrets::set_api_key(&account.id, &key).map_err(|err| err.to_string())
-            };
+            let stored = secrets::set_api_key(&account.id, &key).map_err(|err| err.to_string());
             settings.update(move |settings, tx| {
                 settings.key_stored(account, stored);
                 // The new key's row rises into the list.
@@ -420,9 +495,16 @@ impl Settings {
         self.adding_key = false;
         if let Err(err) = stored {
             tracing::error!("couldn't store the key: {err}");
-            self.tell(Notice::Error(format!("Couldn't store the key: {err}")));
+            self.tell(Notice::Error(format!(
+                "{} {err}",
+                tr("Couldn't store the key.", "Anahtar kaydedilemedi.")
+            )));
             return;
         }
+        self.account_added(account);
+    }
+
+    fn account_added(&mut self, account: ProviderAccount) {
         // Wiped, not just dropped: this was the only copy of the key outside the keychain.
         self.key_input.replace_text("");
         self.key_shown = false;
@@ -434,20 +516,27 @@ impl Settings {
 
     fn remove_account(&mut self, id: &str) {
         self.removing = None;
-        {
+        let needs_key = {
             let mut state = self.hub.state();
+            let needs_key = state
+                .config
+                .account(id)
+                .is_some_and(|account| account.kind.needs_api_key());
             state.config.forget_account(id);
             state.models.remove(id);
-        }
+            needs_key
+        };
         self.save_now();
         self.model_status.remove(id);
 
-        let id = id.to_owned();
-        in_background("cue-delete-key", move || {
-            if let Err(err) = secrets::delete_api_key(&id) {
-                tracing::error!(account = %id, "couldn't delete the key: {err}");
-            }
-        });
+        if needs_key {
+            let id = id.to_owned();
+            in_background("cue-delete-key", move || {
+                if let Err(err) = secrets::delete_api_key(&id) {
+                    tracing::error!(account = %id, "couldn't delete the key: {err}");
+                }
+            });
+        }
         self.apply_recommendations();
         self.hub.refresh();
     }
@@ -461,6 +550,14 @@ impl Settings {
             tx.animated();
             tx.color_motion(ui::COLOR_CHANGE);
         });
+    }
+
+    fn edit_panel(&mut self, edit: impl FnOnce(&mut cue_core::config::PanelOptions)) {
+        edit(&mut self.hub.state().config.panel);
+        if self.hub.is_connected() {
+            self.save_now();
+            self.hub.overlay().update(|overlay, _| overlay.fit_window());
+        }
     }
 
     /// `done` is false while the slider is still being dragged, so a drag saves once.
@@ -521,7 +618,11 @@ impl Settings {
         self.hotkeys_bound(&defaults, failed);
         if self.hotkey_problems.is_empty() {
             self.tell(Notice::Info(
-                "The shortcuts are back to their defaults.".into(),
+                tr(
+                    "The shortcuts are back to their defaults.",
+                    "Varsayılan kısayollar geri yüklendi.",
+                )
+                .into(),
             ));
         }
         self.hub.refresh();
@@ -542,6 +643,27 @@ impl Settings {
     fn set_web_search(&mut self, mode: WebSearchMode) {
         self.hub.state().config.answers.web_search = mode;
         self.save_now();
+    }
+
+    fn set_interface_language(&mut self, language: Language) {
+        self.hub.state().config.language = language;
+        set_language(language);
+        self.save_now();
+        self.hub.refresh();
+    }
+
+    fn set_answer_language(&mut self, language: AnswerLanguage) {
+        self.hub.state().config.answers.language = language;
+        self.save_now();
+    }
+
+    fn toggle_compact(&mut self) {
+        {
+            let mut state = self.hub.state();
+            state.config.overlay.compact = !state.config.overlay.compact;
+        }
+        self.save_now();
+        self.hub.overlay().update(|overlay, _| overlay.fit_window());
     }
 
     /// Saves the SearXNG address and runs a search against it.
@@ -578,7 +700,10 @@ impl Settings {
     fn open_url(&mut self, url: &str, tx: &mut Tx) {
         if let Err(err) = tx.open_url(url) {
             tracing::warn!("couldn't open {url}: {err}");
-            self.tell(Notice::Error(format!("Couldn't open {url}: {err}")));
+            self.tell(Notice::Error(format!(
+                "{} {err}",
+                tr("Couldn't open the link.", "Bağlantı açılamadı.")
+            )));
         }
     }
 
@@ -589,30 +714,28 @@ impl Settings {
 
 /// How far along the player is in getting Cue to answer.
 struct Setup {
-    has_key: bool,
+    has_account: bool,
     has_models: bool,
-    has_asked: bool,
 }
 
 impl Setup {
     fn of(state: &AppState) -> Self {
         let config = &state.config;
         Self {
-            has_key: !config.accounts.is_empty(),
+            has_account: !config.accounts.is_empty(),
             has_models: config.fast_model.is_some() && config.deep_model.is_some(),
-            has_asked: !state.recent_windows.is_empty(),
         }
     }
 
     fn ready(&self) -> bool {
-        self.has_key && self.has_models
+        self.has_account && self.has_models
     }
 
     /// Whether `page` has something the player still has to do.
     fn needs(&self, page: Page) -> bool {
         match page {
-            Page::Providers => !self.has_key,
-            Page::Models => self.has_key && !self.has_models,
+            Page::Providers => !self.has_account,
+            Page::Models => self.has_account && !self.has_models,
             _ => false,
         }
     }
@@ -623,6 +746,7 @@ fn dot(color: Color) -> El {
 }
 
 fn nav_row(k: &Kit, page: Page, selected: bool, attention: bool) -> El {
+    let accent = themes::find("midnight").accent();
     let ink = if selected {
         k.c.text_base
     } else {
@@ -639,7 +763,7 @@ fn nav_row(k: &Kit, page: Page, selected: bool, attention: bool) -> El {
             .w_full()
             .h_full()
             .radius(7.0)
-            .fill(k.c.layer_03)
+            .fill(accent.alpha(0.13))
     });
     row()
         .key(format!("nav-{}", page.key()))
@@ -647,7 +771,7 @@ fn nav_row(k: &Kit, page: Page, selected: bool, attention: bool) -> El {
         .label(page.title())
         .focusable(true)
         .w_full()
-        .h(32.0)
+        .h(29.0)
         .px(10.0)
         .gap(10.0)
         .items_center()
@@ -656,12 +780,17 @@ fn nav_row(k: &Kit, page: Page, selected: bool, attention: bool) -> El {
         .hover(k.c.hover)
         .on_press(move |settings: &mut Settings| settings.go(page))
         .children(highlight)
-        .child(icon(page.icon(), 16.0).key("icon").color(ink))
+        .child(
+            icon(page.icon(), 16.0)
+                .key("icon")
+                .color(if selected { accent } else { ink }),
+        )
         .child(
             text(page.title())
                 .key("title")
                 .font(BODY)
                 .color(ink)
+                .truncate()
                 .grow(1.0),
         )
         .children(attention.then(|| dot(k.c.warning.icon).key("attention")))
@@ -671,10 +800,18 @@ fn sidebar(k: &Kit, settings: &Settings, state: &AppState, setup: &Setup) -> El 
     let rows = Page::ALL
         .into_iter()
         .map(|page| nav_row(k, page, page == settings.page, setup.needs(page)));
-    let (status_color, status) = if setup.ready() {
-        (k.c.success.icon, "Ready to answer")
+    let (status_color, status) = if !settings.hotkey_problems.is_empty() {
+        (
+            k.c.warning.icon,
+            tr("Check shortcuts", "Kısayolları kontrol edin"),
+        )
+    } else if setup.ready() {
+        (
+            k.c.success.icon,
+            tr("Ready to answer", "Yanıt vermeye hazır"),
+        )
     } else {
-        (k.c.warning.icon, "Setup needed")
+        (k.c.warning.icon, tr("Setup needed", "Kurulum gerekli"))
     };
     let update_waiting = matches!(state.update, UpdateStatus::Available(_));
     col()
@@ -685,21 +822,75 @@ fn sidebar(k: &Kit, settings: &Settings, state: &AppState, setup: &Setup) -> El 
         .gap(2.0)
         .fill(k.c.layer_01)
         .child(
-            col()
+            row()
                 .key("brand")
-                .px(10.0)
+                .px(6.0)
                 .pt(6.0)
                 .pb(14.0)
-                .gap(2.0)
-                .child(
-                    text("Cue")
-                        .font(rune::TextStyle::new(17.0, 650.0))
-                        .color(k.c.text_base),
+                .gap(8.0)
+                .items_center()
+                .children(
+                    settings
+                        .logo
+                        .as_ref()
+                        .map(|logo| el().key("logo").size(38.0, 38.0).pixels(logo)),
                 )
-                .child(text("Game assistant").font(SMALL).color(k.c.text_muted)),
+                .child(
+                    col()
+                        .key("name")
+                        .gap(2.0)
+                        .child(
+                            text("Cue")
+                                .font(rune::TextStyle::new(17.0, 650.0))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(tr("Game assistant", "Oyun asistanı"))
+                                .font(SMALL)
+                                .color(k.c.text_muted),
+                        ),
+                ),
         )
-        .children(rows)
-        .child(el().key("spacer").grow(1.0))
+        .child(
+            col()
+                .key("navigation")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .gap(2.0)
+                .children(rows),
+        )
+        .child(
+            col()
+                .key("language")
+                .px(6.0)
+                .pb(8.0)
+                .gap(4.0)
+                .child(
+                    text(tr("Interface language", "Arayüz dili"))
+                        .font(SMALL)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    SegmentedControl::new(
+                        &["English", "Türkçe"],
+                        Some(usize::from(state.config.language == Language::Turkish)),
+                    )
+                    .label(tr("Interface language", "Arayüz dili"))
+                    .fit()
+                    .on_pick(|settings: &mut Settings, index, _| {
+                        let language = if index == 0 {
+                            Language::English
+                        } else {
+                            Language::Turkish
+                        };
+                        settings.set_interface_language(language);
+                    })
+                    .build(k),
+                ),
+        )
         .child(
             col()
                 .key("status")
@@ -716,12 +907,18 @@ fn sidebar(k: &Kit, settings: &Settings, state: &AppState, setup: &Setup) -> El 
                 )
                 .child(
                     text(if update_waiting {
-                        format!("Version {} · update available", update::CURRENT_VERSION)
+                        format!(
+                            "{} {} · {}",
+                            tr("Version", "Sürüm"),
+                            update::CURRENT_VERSION,
+                            tr("update available", "güncelleme var")
+                        )
                     } else {
-                        format!("Version {}", update::CURRENT_VERSION)
+                        format!("{} {}", tr("Version", "Sürüm"), update::CURRENT_VERSION)
                     })
                     .font(SMALL)
-                    .color(k.c.text_faint),
+                    .color(k.c.text_faint)
+                    .wrap(),
                 ),
         )
 }
@@ -778,8 +975,10 @@ fn key_help(k: &Kit, key: &str, keys: &[String], title: &str, detail: &str) -> E
         .py(10.0)
         .gap(12.0)
         .items_center()
-        .child(row().key("keys").w(118.0).child(if keys.is_empty() {
-            text("Not set").font(SMALL).color(k.c.text_faint)
+        .child(row().key("keys").min_w(136.0).child(if keys.is_empty() {
+            text(tr("Not set", "Atanmamış"))
+                .font(SMALL)
+                .color(k.c.text_faint)
         } else {
             ui::keycaps(k, keys)
         }))
@@ -794,29 +993,39 @@ fn go_button(k: &Kit, label: &str, variant: ButtonVariant, page: Page) -> El {
 }
 
 fn start_page(k: &Kit, state: &AppState, setup: &Setup) -> Vec<El> {
+    if setup.ready() {
+        return home_page(k, state);
+    }
+
     let config = &state.config;
-    let keys = match config.accounts.as_slice() {
-        [] => "Paste an API key from Anthropic, OpenAI, Google or OpenCode.".to_owned(),
-        [account] => format!("{} is connected.", account.display_name()),
-        accounts => format!("{} keys are connected.", accounts.len()),
-    };
-    let model_name = |tier| {
-        config
-            .model_for(tier)
-            .map_or("none", |model| model.model.as_str())
-    };
-    let models = if setup.has_models {
-        format!(
-            "Fast: {} · Deep: {}",
-            model_name(Tier::Fast),
-            model_name(Tier::Deep)
+    let accounts = match config.accounts.as_slice() {
+        [] => tr(
+            "Add an API key or connect to Ollama on this computer.",
+            "Bir API anahtarı ekleyin veya bu bilgisayardaki Ollama'ya bağlanın.",
         )
-    } else if setup.has_key {
-        "Pick the models that answer quick and deep questions.".to_owned()
-    } else {
-        "Cue suggests models as soon as a key is connected.".to_owned()
+        .to_owned(),
+        [account] => format!(
+            "{} {}",
+            account_label(account),
+            tr("is connected.", "bağlı.")
+        ),
+        accounts => format!(
+            "{} {}",
+            accounts.len(),
+            tr("providers are connected.", "sağlayıcı bağlı.")
+        ),
     };
-    let ask = hotkeys::keycaps(&config.hotkeys.ask);
+    let models = if setup.has_account {
+        tr(
+            "Choose models for quick and detailed answers.",
+            "Hızlı ve ayrıntılı yanıtlar için model seçin.",
+        )
+    } else {
+        tr(
+            "Cue suggests models after you connect a provider.",
+            "Bir sağlayıcı bağladıktan sonra Cue model önerir.",
+        )
+    };
     let steps = ui::card(
         k,
         "steps",
@@ -825,13 +1034,23 @@ fn start_page(k: &Kit, state: &AppState, setup: &Setup) -> Vec<El> {
                 k,
                 "step-key",
                 1,
-                setup.has_key,
-                "Connect a provider",
-                keys,
-                Some(if setup.has_key {
-                    go_button(k, "Manage", ButtonVariant::Ghost, Page::Providers)
+                setup.has_account,
+                tr("Connect a provider", "Bir sağlayıcı bağlayın"),
+                accounts,
+                Some(if setup.has_account {
+                    go_button(
+                        k,
+                        tr("Manage", "Yönet"),
+                        ButtonVariant::Ghost,
+                        Page::Providers,
+                    )
                 } else {
-                    go_button(k, "Add a key", ButtonVariant::Contrast, Page::Providers)
+                    go_button(
+                        k,
+                        tr("Add provider", "Sağlayıcı ekle"),
+                        ButtonVariant::Contrast,
+                        Page::Providers,
+                    )
                 }),
             ),
             step(
@@ -839,63 +1058,33 @@ fn start_page(k: &Kit, state: &AppState, setup: &Setup) -> Vec<El> {
                 "step-models",
                 2,
                 setup.has_models,
-                "Choose your models",
-                models,
-                setup.has_key.then(|| {
-                    let variant = if setup.has_models {
-                        ButtonVariant::Ghost
-                    } else {
-                        ButtonVariant::Contrast
-                    };
-                    go_button(k, "Choose", variant, Page::Models)
+                tr("Choose your models", "Modellerinizi seçin"),
+                models.to_owned(),
+                setup.has_account.then(|| {
+                    go_button(
+                        k,
+                        tr("Choose", "Seç"),
+                        ButtonVariant::Contrast,
+                        Page::Models,
+                    )
                 }),
             ),
             step(
                 k,
                 "step-ask",
                 3,
-                setup.has_asked,
-                "Ask in your game",
+                config.has_answered,
+                tr("Ask in your game", "Oyun içinde soru sorun"),
                 format!(
-                    "Press {} while you play. Cue looks at the game and answers on top of it.",
-                    hotkeys::pretty(&config.hotkeys.ask)
+                    "{} {} {}",
+                    tr("Press", "Oynarken"),
+                    hotkeys::pretty(&config.hotkeys.ask),
+                    tr(
+                        "while you play to open Cue.",
+                        "tuşlarına basarak Cue'yu açın."
+                    ),
                 ),
                 None,
-            ),
-        ],
-    );
-
-    let how = ui::card(
-        k,
-        "keys",
-        [
-            key_help(
-                k,
-                "key-ask",
-                &ask,
-                "Quick answer",
-                "Captures the game and asks the fast model.",
-            ),
-            key_help(
-                k,
-                "key-deep",
-                &hotkeys::keycaps(&config.hotkeys.ask_deep),
-                "Deeper answer",
-                "For strategy and build questions. Slower, more thorough.",
-            ),
-            key_help(
-                k,
-                "key-show",
-                &hotkeys::keycaps(&config.hotkeys.show),
-                "Bring back the last answer",
-                "Shows the overlay again, without a new capture.",
-            ),
-            key_help(
-                k,
-                "key-hide",
-                &["Esc".to_owned()],
-                "Hide the overlay",
-                "Hands the keyboard back to the game.",
             ),
         ],
     );
@@ -903,46 +1092,212 @@ fn start_page(k: &Kit, state: &AppState, setup: &Setup) -> Vec<El> {
     vec![
         ui::page_header(
             k,
-            "Welcome to Cue",
-            "Ask about what's on your screen without leaving the game.",
+            tr("Welcome to Cue", "Cue'ya hoş geldiniz"),
+            tr(
+                "Ask about what's on your screen while you play.",
+                "Oynarken ekranınızdakiler hakkında soru sorun.",
+            ),
         ),
-        ui::group(k, "setup", "Set up", steps),
-        ui::group(k, "how", "While you play", how),
+        ui::group(k, "setup", tr("Set up", "Kurulum"), steps),
+        ui::hint(k, tr(
+            "Use Select area to preview or crop your capture. Cue sends the image to your selected provider only when you send a question.",
+            "Alan seç ile görüntüyü önizleyebilir veya kırpabilirsiniz. Cue görüntüyü yalnızca soruyu gönderdiğinizde seçtiğiniz sağlayıcıya iletir.",
+        )).key("capture-privacy"),
+    ]
+}
+
+fn selected_model_name(state: &AppState, tier: Tier) -> &str {
+    let Some(model) = state.config.model_for(tier) else {
+        return tr("No model selected", "Model seçilmedi");
+    };
+    state
+        .models
+        .get(&model.account_id)
+        .and_then(|models| models.iter().find(|entry| entry.id == model.model))
+        .and_then(|entry| entry.display_name.as_deref())
+        .unwrap_or(&model.model)
+}
+
+fn home_page(k: &Kit, state: &AppState) -> Vec<El> {
+    let hotkeys = &state.config.hotkeys;
+    let shortcuts = ui::card(
+        k,
+        "keys",
+        [
+            key_help(
+                k,
+                "key-ask",
+                &hotkeys::keycaps(&hotkeys.ask),
+                tr("Quick answer", "Hızlı yanıt"),
+                selected_model_name(state, Tier::Fast),
+            ),
+            key_help(
+                k,
+                "key-deep",
+                &hotkeys::keycaps(&hotkeys.ask_deep),
+                tr("Detailed answer", "Ayrıntılı yanıt"),
+                selected_model_name(state, Tier::Deep),
+            ),
+            key_help(
+                k,
+                "key-show",
+                &hotkeys::keycaps(&hotkeys.show),
+                tr("Reopen the last answer", "Son yanıtı yeniden aç"),
+                tr(
+                    "Uses the previous capture.",
+                    "Önceki ekran görüntüsünü kullanır.",
+                ),
+            ),
+            key_help(
+                k,
+                "key-hide",
+                &["Esc".to_owned()],
+                tr("Hide the overlay", "Oyun panelini gizle"),
+                tr("Returns focus to the game.", "Odağı oyuna geri verir."),
+            ),
+        ],
+    );
+
+    let mut page = vec![
+        ui::page_header(
+            k,
+            Page::Start.title(),
+            tr(
+                "Open Cue with a shortcut while your game has focus.",
+                "Oyun ön plandayken bir kısayolla Cue'yu açın.",
+            ),
+        ),
         row()
             .key("start-actions")
             .gap(8.0)
+            .flex_wrap()
             .child(
-                Button::new("Show the overlay")
-                    .variant(ButtonVariant::Outline)
+                Button::new(tr("Show overlay", "Paneli göster"))
+                    .variant(ButtonVariant::Contrast)
                     .on_press(Settings::show_overlay)
                     .build(k),
             )
             .child(go_button(
                 k,
-                "Change shortcuts",
+                tr("Change shortcuts", "Kısayolları değiştir"),
                 ButtonVariant::Ghost,
                 Page::Shortcuts,
+            ))
+            .child(go_button(
+                k,
+                tr("Change models", "Modelleri değiştir"),
+                ButtonVariant::Ghost,
+                Page::Models,
             )),
-    ]
+    ];
+
+    if !state.config.has_answered {
+        page.push(
+            Callout::info()
+                .title(tr("Ask your first question", "İlk sorunuzu sorun"))
+                .description(tr(
+                    "Switch to your game and use the quick answer shortcut below. Type your question in the overlay and press Enter.",
+                    "Oyuna geçip aşağıdaki hızlı yanıt kısayolunu kullanın. Sorunuzu panele yazıp Enter'a basın.",
+                ))
+                .build(k)
+                .key("first-answer"),
+        );
+    }
+
+    page.push(ui::group(
+        k,
+        "in-game",
+        tr("In-game shortcuts", "Oyun içi kısayollar"),
+        shortcuts,
+    ));
+    if let Some(recent) = state.recent_windows.first() {
+        let profile = state.config.game_for(&recent.app, &recent.title);
+        let action = match profile {
+            Some(profile) => {
+                let id = profile.id.clone();
+                Button::new(tr("Edit profile", "Profili düzenle"))
+                    .variant(ButtonVariant::Outline)
+                    .on_press(move |settings: &mut Settings| {
+                        game_editor::edit_profile(&settings.hub, &id)
+                    })
+                    .build(k)
+            }
+            None => {
+                let (app, title) = (recent.app.clone(), recent.title.clone());
+                Button::new(tr("Add profile", "Profil ekle"))
+                    .variant(ButtonVariant::Outline)
+                    .on_press(move |settings: &mut Settings| {
+                        game_editor::edit_window(&settings.hub, &app, &title)
+                    })
+                    .build(k)
+            }
+        };
+        page.push(ui::group(
+            k,
+            "recent-game",
+            tr("Last captured game", "Son oyun"),
+            ui::card(
+                k,
+                "recent-game-card",
+                [ui::setting(
+                    k,
+                    "recent-game-details",
+                    profile.map_or(recent.app.as_str(), |game| game.name.as_str()),
+                    Some(match profile {
+                        Some(_) => recent.app.clone(),
+                        None => tr("No profile yet", "Henüz profil yok").to_owned(),
+                    }),
+                    action,
+                )],
+            ),
+        ));
+    }
+    page
 }
 
 fn account_row(k: &Kit, settings: &Settings, account: &ProviderAccount) -> El {
+    let local = !account.kind.needs_api_key();
+    let evren = account.kind == ProviderKind::Evren;
+    let retry = (local || evren)
+        && matches!(
+            settings.model_status.get(&account.id),
+            Some(ModelStatus::Loaded(_) | ModelStatus::Failed(_))
+        );
     let status = match settings.model_status.get(&account.id) {
+        Some(ModelStatus::Loaded(0)) if evren => ui::hint(
+            k,
+            tr("This EVREN key has no available vision chat models. Check model access and refresh.",
+               "Bu EVREN anahtarıyla kullanılabilen görsel sohbet modeli bulunamadı. Model erişimini kontrol edip yenileyin."),
+        ).key("empty-evren"),
+        Some(ModelStatus::Loaded(0)) if local => ui::hint(
+            k,
+            tr(
+                "No local vision models found. Install one in Ollama, then refresh.",
+                "Yerel görsel model bulunamadı. Ollama'da bir model yükleyip yenileyin.",
+            ),
+        )
+        .key("empty-local"),
         Some(ModelStatus::Loaded(count)) => row().key("loaded").child(
-            Badge::new(format!("{count} models"))
+            Badge::new(format!("{count} {}", tr("models", "model")))
                 .variant(BadgeVariant::Success)
                 .build(k),
         ),
-        Some(ModelStatus::Failed(err)) => {
-            ui::paragraph(err.clone(), SMALL, k.c.danger.fg).key("failed")
-        }
+        Some(ModelStatus::Failed(err)) => ui::paragraph(
+            format!(
+                "{} {err}",
+                tr("Couldn't list models.", "Modeller listelenemedi.")
+            ),
+            SMALL,
+            k.c.danger.fg,
+        )
+        .key("failed"),
         Some(ModelStatus::Loading) | None => row()
             .key("loading")
             .gap(6.0)
             .items_center()
             .child(Spinner::new().size(12.0).build(k))
             .child(
-                text("Listing its models…")
+                text(tr("Loading models…", "Modeller yükleniyor…"))
                     .font(SMALL)
                     .color(k.c.text_muted),
             ),
@@ -951,18 +1306,55 @@ fn account_row(k: &Kit, settings: &Settings, account: &ProviderAccount) -> El {
     let confirming = settings.removing.as_deref() == Some(&account.id);
     // Removing takes two clicks in two places. The button that was clicked turns into the
     // way back, so a double click can't delete a key.
-    let remove_key = confirming.then(|| {
+    let confirm_remove = confirming.then(|| {
         let id = id.clone();
         el().key("confirm").transition(ui::rise()).child(
-            Button::new("Remove key")
-                .variant(ButtonVariant::Danger)
-                .on_press(move |settings: &mut Settings| settings.remove_account(&id))
+            Button::new(if local {
+                tr("Remove Ollama", "Ollama'yı kaldır")
+            } else {
+                tr("Remove key", "Anahtarı kaldır")
+            })
+            .variant(ButtonVariant::Danger)
+            .on_press(move |settings: &mut Settings| settings.remove_account(&id))
+            .build(k),
+        )
+    });
+    let refresh = (retry && !confirming).then(|| {
+        let account = account.clone();
+        el().key("refresh").child(
+            Button::new(tr("Refresh", "Yenile"))
+                .variant(ButtonVariant::Outline)
+                .on_press(move |settings: &mut Settings| settings.load_models(account.clone()))
                 .build(k),
         )
     });
-    let actions = row().key("actions").gap(6.0).children(remove_key).child(
-        el().key("remove").child(
-            Button::new(if confirming { "Keep" } else { "Remove" })
+    let actions = row()
+        .key("actions")
+        .gap(6.0)
+        .children(
+            (evren
+                && !confirming
+                && matches!(
+                    settings.model_status.get(&account.id),
+                    Some(ModelStatus::Loaded(1..))
+                ))
+            .then(|| {
+                Button::new(tr("Pick models", "Model seç"))
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut Settings| s.go(Page::Models))
+                    .build(k)
+                    .key("evren-models")
+            }),
+        )
+        .children(refresh)
+        .children(confirm_remove)
+        .child(
+            el().key("remove").child(
+                Button::new(if confirming {
+                    tr("Keep", "Vazgeç")
+                } else {
+                    tr("Remove", "Kaldır")
+                })
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |settings: &mut Settings| {
                     settings.removing = if settings.removing.as_deref() == Some(&id) {
@@ -972,8 +1364,8 @@ fn account_row(k: &Kit, settings: &Settings, account: &ProviderAccount) -> El {
                     }
                 })
                 .build(k),
-        ),
-    );
+            ),
+        );
     row()
         .key(format!("account-{}", account.id))
         .w_full()
@@ -990,7 +1382,7 @@ fn account_row(k: &Kit, settings: &Settings, account: &ProviderAccount) -> El {
                 .min_w(0.0)
                 .gap(4.0)
                 .child(
-                    text(account.display_name().to_owned())
+                    text(account_label(account).to_owned())
                         .font(BODY)
                         .color(k.c.text_base)
                         .truncate(),
@@ -1009,8 +1401,11 @@ fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Co
                 k,
                 "no-accounts",
                 &ui::KEY,
-                "No keys yet",
-                "Add one below and Cue can start answering.",
+                tr("No providers yet", "Henüz sağlayıcı yok"),
+                tr(
+                    "Connect a provider below to get answers.",
+                    "Yanıt almak için aşağıdan bir sağlayıcı bağlayın.",
+                ),
             )],
         )
     } else {
@@ -1026,10 +1421,10 @@ fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Co
 
     let kinds = ProviderKind::ALL
         .into_iter()
-        .filter(|kind| kind.needs_api_key() && providers::is_supported(*kind))
-        .map(|kind| SelectOption::new(kind.slug(), kind.display_name()));
+        .filter(|kind| providers::is_supported(*kind))
+        .map(|kind| SelectOption::new(kind.slug(), provider_label(kind)));
     let provider = Select::options("provider", kinds)
-        .label("Provider")
+        .label(tr("Provider", "Sağlayıcı"))
         .current(Some(settings.new_kind.slug()))
         .appearance(SelectAppearance::Field)
         .fill()
@@ -1042,15 +1437,20 @@ fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Co
                 .into_iter()
                 .find(|kind| kind.slug() == slug)
             {
+                // A partially typed key must not follow a switch to a different host.
+                if settings.new_kind != kind {
+                    settings.key_input.replace_text("");
+                    settings.key_shown = false;
+                }
                 settings.new_kind = kind;
             }
         })
         .build(k, layer);
 
     let reveal = if settings.key_shown {
-        IconButton::new(k.glyph.eye_off).label("Hide the key")
+        IconButton::new(k.glyph.eye_off).label(tr("Hide the key", "Anahtarı gizle"))
     } else {
-        IconButton::new(k.glyph.eye).label("Show the key")
+        IconButton::new(k.glyph.eye).label(tr("Show the key", "Anahtarı göster"))
     }
     .on_press(|settings: &mut Settings| settings.key_shown = !settings.key_shown)
     .build(k);
@@ -1063,11 +1463,8 @@ fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Co
             el().key("key-input").grow(1.0).shrink().min_w(0.0).child(
                 TextInput::new(&settings.key_input)
                     .width(None)
-                    .label("API key")
-                    .placeholder(format!(
-                        "Paste your {} key",
-                        settings.new_kind.display_name()
-                    ))
+                    .label(tr("API key", "API anahtarı"))
+                    .placeholder(tr("Paste your key", "Anahtarınızı yapıştırın"))
                     .secure()
                     .revealed(settings.key_shown)
                     .trailing(reveal)
@@ -1078,9 +1475,9 @@ fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Co
         )
         .child(
             Button::new(if settings.adding_key {
-                "Adding…"
+                tr("Adding…", "Ekleniyor…")
             } else {
-                "Add key"
+                tr("Add key", "Anahtar ekle")
             })
             .variant(ButtonVariant::Contrast)
             .disabled(settings.adding_key)
@@ -1088,28 +1485,75 @@ fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Co
             .build(k),
         );
 
-    let mut add = vec![
-        ui::stacked(k, "provider-row", "Provider", None, provider),
+    let connection = if settings.new_kind.needs_api_key() {
         ui::stacked(
             k,
             "key-row",
-            "API key",
-            Some("Kept in your system keychain, never in Cue's config file.".to_owned()),
+            tr("API key", "API anahtarı"),
+            Some(
+                tr(
+                    "Stored in your system keychain.",
+                    "Sisteminizin anahtar kasasında saklanır.",
+                )
+                .to_owned(),
+            ),
             key,
+        )
+    } else {
+        let connected = config
+            .accounts
+            .iter()
+            .any(|account| account.kind == settings.new_kind);
+        ui::setting(
+            k,
+            "local-row",
+            tr("Ollama on this computer", "Bu bilgisayardaki Ollama"),
+            Some(tr(
+                "Start Ollama and install a local vision model. Cue connects on port 11434.",
+                "Ollama'yı başlatıp yerel bir görsel model yükleyin. Cue 11434 numaralı bağlantı noktasını kullanır.",
+            ).into()),
+            Button::new(if connected {
+                tr("Connected", "Bağlı")
+            } else {
+                tr("Connect Ollama", "Ollama'yı bağla")
+            })
+                .variant(ButtonVariant::Contrast)
+                .disabled(settings.adding_key || connected)
+                .on_press(Settings::add_account)
+                .build(k),
+        )
+    };
+    let mut add = vec![
+        ui::stacked(
+            k,
+            "provider-row",
+            tr("Provider", "Sağlayıcı"),
+            None,
+            provider,
         ),
+        connection,
     ];
+    if settings.new_kind == ProviderKind::Evren {
+        add.insert(1, ui::padded("evren-help", ui::labels(
+            k,
+            tr("EVREN LLM inference key", "EVREN LLM Çıkarım anahtarı"),
+            Some(tr(
+                "Review the LLM terms in EVREN. Cue lists only chat models that can read screenshots. After adding the key, choose your Fast and Detailed models.",
+                "EVREN’de LLM kullanım koşullarını kontrol edin. Cue yalnızca ekran görüntülerini okuyabilen sohbet modellerini listeler. Anahtarı ekledikten sonra Hızlı ve Ayrıntılı modelleri seçin.",
+            ).to_owned()),
+        )));
+    }
     if settings.new_kind == ProviderKind::OpenCodeGo {
         add.insert(
             1,
             ui::padded(
                 "opencode-go",
                 Callout::warning()
-                    .title("OpenCode Go is meant for coding agents")
-                    .description(
-                        "Cue identifies itself honestly, but OpenCode may limit or flag game \
-                         questions sent through it (see opencode.ai/docs/go). OpenCode Zen or a \
-                         direct provider key avoids this.",
-                    )
+                    .title(tr("OpenCode Go is meant for coding agents", "OpenCode Go kodlama ajanları içindir"))
+                    .description(tr(
+                        "OpenCode may limit or flag game questions (see opencode.ai/docs/go). You can use OpenCode Zen or a direct provider key.",
+                        "OpenCode, oyun sorularını sınırlayabilir veya işaretleyebilir (bkz. opencode.ai/docs/go). OpenCode Zen ya da doğrudan sağlayıcı anahtarı kullanabilirsiniz.",
+                    ))
                     .build(k),
             )
             .transition(ui::rise()),
@@ -1119,12 +1563,24 @@ fn providers_page(k: &Kit, layer: &mut Vec<El>, settings: &Settings, config: &Co
     vec![
         ui::page_header(
             k,
-            "Providers",
-            "The AI services that answer your questions. Bring your own key; you pay the \
-             provider directly.",
+            Page::Providers.title(),
+            tr(
+                "Connect a cloud provider with your API key or run vision models locally with Ollama.",
+                "API anahtarınızla bir bulut sağlayıcısı bağlayın veya Ollama ile yerel görsel model çalıştırın.",
+            ),
         ),
-        ui::group(k, "your-keys", "Your keys", accounts),
-        ui::group(k, "add-key", "Add a key", ui::card(k, "add", add)),
+        ui::group(
+            k,
+            "your-keys",
+            tr("Connected providers", "Bağlı sağlayıcılar"),
+            accounts,
+        ),
+        ui::group(
+            k,
+            "add-key",
+            tr("Add a provider", "Sağlayıcı ekle"),
+            ui::card(k, "add", add),
+        ),
     ]
 }
 
@@ -1146,14 +1602,22 @@ fn model_select(
         .filter(|model| !choices.iter().any(|choice| choice.is(model)))
         .map(|model| model.model.clone());
     let (key, label, picker) = match tier {
-        Tier::Fast => ("fast-model", "Fast model", &settings.fast_picker),
-        Tier::Deep => ("deep-model", "Deep model", &settings.deep_picker),
+        Tier::Fast => (
+            "fast-model",
+            tr("Fast model", "Hızlı model"),
+            &settings.fast_picker,
+        ),
+        Tier::Deep => (
+            "deep-model",
+            tr("Deep model", "Ayrıntılı model"),
+            &settings.deep_picker,
+        ),
     };
     Select::options(key, choices.iter().map(model_picker::ModelChoice::option))
         .label(label)
         .current(current.as_deref())
         .current_label(unlisted)
-        .placeholder(MODEL_PLACEHOLDER)
+        .placeholder(tr("Pick a model", "Model seçin"))
         .appearance(SelectAppearance::Field)
         .fill()
         .match_trigger_width()
@@ -1167,13 +1631,15 @@ fn model_select(
 
 fn effort_control(k: &Kit, key: &str, current: Effort, tier: Tier) -> El {
     let labels = Effort::ALL.map(|effort| match effort {
-        Effort::Default => "Auto",
-        effort => effort.label(),
+        Effort::Default => tr("Auto", "Otomatik"),
+        Effort::Low => tr("Low", "Düşük"),
+        Effort::Medium => tr("Medium", "Orta"),
+        Effort::High => tr("High", "Yüksek"),
     });
     let selected = Effort::ALL.iter().position(|effort| *effort == current);
     el().key(key).child(
         SegmentedControl::new(&labels, selected)
-            .label("Thinking effort")
+            .label(tr("Thinking effort", "Düşünme düzeyi"))
             .fit()
             .on_pick(move |settings: &mut Settings, index, _| {
                 if let Some(effort) = Effort::ALL.get(index) {
@@ -1184,32 +1650,26 @@ fn effort_control(k: &Kit, key: &str, current: Effort, tier: Tier) -> El {
     )
 }
 
-const SEARCH_MODES: [(WebSearchMode, &str); 3] = [
-    (WebSearchMode::Off, "Off"),
-    (WebSearchMode::Provider, "Provider"),
-    (WebSearchMode::Searxng, "SearXNG"),
-];
-
 fn search_details(k: &Kit, settings: &Settings, mode: WebSearchMode) -> El {
     match mode {
         WebSearchMode::Off => ui::padded(
             "search-off",
             ui::hint(
                 k,
-                "Models answer from what they already know, which can be out of date for new \
-                 games and patches.",
+                tr(
+                    "Models answer from what they already know, which can be out of date for new games and patches.",
+                    "Modeller mevcut bilgilerine dayanarak yanıt verir. Bu bilgiler yeni oyun ve yamalar için güncel olmayabilir.",
+                ),
             ),
         ),
         WebSearchMode::Provider => ui::padded(
             "search-provider",
             Callout::warning()
-                .title("The provider bills every search")
-                .description(
-                    "Claude, GPT and Gemini models search with their provider's own tool, on \
-                     top of tokens; check its pricing. Claude models through OpenCode can't use \
-                     it, and other models answer without searching: use SearXNG for those. Cue \
-                     allows up to 4 searches per answer and shows how many were made.",
-                )
+                .title(tr("The provider bills every search", "Sağlayıcı her arama için ücret alır"))
+                .description(tr(
+                    "Claude, GPT and Gemini use their provider's search tool. Search fees are separate from token fees. Use SearXNG for other models or for Claude through OpenCode. Cue shows how many searches it used, up to 4 per answer.",
+                    "Claude, GPT ve Gemini sağlayıcılarının arama aracını kullanır. Arama ve belirteç ücretleri ayrıdır. Diğer modeller veya OpenCode üzerinden Claude için SearXNG kullanın. Cue yanıt başına en fazla 4 arama yapar ve sayısını gösterir.",
+                ))
                 .build(k),
         ),
         WebSearchMode::Searxng => {
@@ -1220,17 +1680,21 @@ fn search_details(k: &Kit, settings: &Settings, mode: WebSearchMode) -> El {
                     .gap(6.0)
                     .items_center()
                     .child(Spinner::new().size(12.0).build(k))
-                    .child(text("Searching…").font(SMALL).color(k.c.text_muted)),
+                    .child(text(tr("Searching…", "Aranıyor…")).font(SMALL).color(k.c.text_muted)),
                 SearxngCheck::Passed(count) => ui::paragraph(
-                    format!("It works: {count} results for a test search."),
+                    format!("{count} {}", tr("results from the test search.", "test sonucu bulundu.")),
                     SMALL,
                     k.c.success.fg,
                 )
                 .key("check-passed")
                 .transition(ui::rise()),
-                SearxngCheck::Failed(err) => ui::paragraph(err.clone(), SMALL, k.c.danger.fg)
-                    .key("check-failed")
-                    .transition(ui::rise()),
+                SearxngCheck::Failed(err) => ui::paragraph(
+                    format!("{} {err}", tr("Test search failed.", "Test araması başarısız oldu.")),
+                    SMALL,
+                    k.c.danger.fg,
+                )
+                .key("check-failed")
+                .transition(ui::rise()),
             });
             let address = row()
                 .key("searxng-row")
@@ -1245,7 +1709,7 @@ fn search_details(k: &Kit, settings: &Settings, mode: WebSearchMode) -> El {
                         .child(
                             TextInput::new(&settings.searxng_input)
                                 .width(None)
-                                .label("SearXNG address")
+                                .label(tr("SearXNG address", "SearXNG adresi"))
                                 .placeholder(cue_core::search::DEFAULT_SEARXNG_URL)
                                 .on_edit(|settings: &mut Settings| &mut settings.searxng_input)
                                 .on_submit(|settings: &mut Settings, _| settings.check_searxng())
@@ -1253,7 +1717,7 @@ fn search_details(k: &Kit, settings: &Settings, mode: WebSearchMode) -> El {
                         ),
                 )
                 .child(
-                    Button::new("Save and test")
+                    Button::new(tr("Save and test", "Kaydet ve dene"))
                         .variant(ButtonVariant::Outline)
                         .disabled(running)
                         .on_press(Settings::check_searxng)
@@ -1267,12 +1731,13 @@ fn search_details(k: &Kit, settings: &Settings, mode: WebSearchMode) -> El {
                 .gap(8.0)
                 .child(ui::labels(
                     k,
-                    "Your SearXNG address",
+                    tr("Your SearXNG address", "SearXNG adresiniz"),
                     Some(
-                        "Free, and searches stay between you and the engines SearXNG uses. The \
-                         model has to support tool calls, and SearXNG must serve JSON: add json \
-                         under search: formats: in its settings.yml. Up to 4 searches per answer."
-                            .to_owned(),
+                        tr(
+                            "Searches go to the engines your SearXNG instance uses. Choose a model that supports tool calls and enable JSON in search.formats in SearXNG's settings.yml. Cue can search up to 4 times per answer.",
+                            "Aramalar SearXNG sunucunuzun kullandığı arama motorlarına gider. Araç çağrılarını destekleyen bir model seçin ve SearXNG settings.yml dosyasında search.formats alanına json ekleyin. Cue yanıt başına en fazla 4 arama yapar.",
+                        )
+                        .to_owned(),
                     ),
                 ))
                 .child(address)
@@ -1291,7 +1756,39 @@ fn models_page(
 ) -> Vec<El> {
     let config = &state.config;
     let answers = &config.answers;
-    let models = if setup.has_key {
+    let answer_languages = [
+        (AnswerLanguage::Auto, tr("Auto", "Otomatik")),
+        (AnswerLanguage::English, "English"),
+        (AnswerLanguage::Turkish, "Türkçe"),
+    ];
+    let answer_language_labels = answer_languages.map(|(_, label)| label);
+    let answer_language = ui::setting(
+        k,
+        "answer-language-row",
+        tr("Answer language", "Yanıt dili"),
+        Some(
+            tr(
+                "Auto follows the language of your question.",
+                "Otomatik ayarda yanıtlar sorunuzun dilinde gelir.",
+            )
+            .to_owned(),
+        ),
+        SegmentedControl::new(
+            &answer_language_labels,
+            answer_languages
+                .iter()
+                .position(|(language, _)| *language == answers.language),
+        )
+        .label(tr("Answer language", "Yanıt dili"))
+        .fit()
+        .on_pick(move |settings: &mut Settings, index, _| {
+            if let Some((language, _)) = answer_languages.get(index) {
+                settings.set_answer_language(*language);
+            }
+        })
+        .build(k),
+    );
+    let models = if setup.has_account {
         ui::card(
             k,
             "models",
@@ -1299,26 +1796,52 @@ fn models_page(
                 ui::stacked(
                     k,
                     "fast",
-                    format!("Fast · {}", hotkeys::pretty(&config.hotkeys.ask)),
-                    Some("For quick questions: what is this, where do I go.".to_owned()),
+                    format!(
+                        "{} · {}",
+                        tr("Fast", "Hızlı"),
+                        hotkeys::pretty(&config.hotkeys.ask)
+                    ),
+                    Some(
+                        tr(
+                            "For quick questions about items or where to go.",
+                            "Eşyalar veya nereye gideceğiniz hakkında hızlı sorular için.",
+                        )
+                        .to_owned(),
+                    ),
                     model_select(k, layer, settings, state, Tier::Fast),
                 ),
                 ui::stacked(
                     k,
                     "deep",
-                    format!("Deep · {}", hotkeys::pretty(&config.hotkeys.ask_deep)),
-                    Some("For strategy: builds, bosses, what to do next.".to_owned()),
+                    format!(
+                        "{} · {}",
+                        tr("Detailed", "Ayrıntılı"),
+                        hotkeys::pretty(&config.hotkeys.ask_deep)
+                    ),
+                    Some(
+                        tr(
+                            "For strategy, builds and boss fights.",
+                            "Strateji, karakter dizilimleri ve boss savaşları için.",
+                        )
+                        .to_owned(),
+                    ),
                     model_select(k, layer, settings, state, Tier::Deep),
                 ),
             ],
         )
     } else {
         Callout::warning()
-            .title("Connect a provider first")
-            .description("Models show up here once Cue has a key to list them with.")
+            .title(tr(
+                "Connect a provider first",
+                "Önce bir sağlayıcı bağlayın",
+            ))
+            .description(tr(
+                "Connect a provider to see its models here.",
+                "Modelleri burada görmek için bir sağlayıcı bağlayın.",
+            ))
             .action(go_button(
                 k,
-                "Add a key",
+                tr("Add provider", "Sağlayıcı ekle"),
                 ButtonVariant::Contrast,
                 Page::Providers,
             ))
@@ -1333,22 +1856,27 @@ fn models_page(
             ui::setting(
                 k,
                 "fast-effort-row",
-                "Fast answers",
+                tr("Quick answers", "Hızlı yanıtlar"),
                 None,
                 effort_control(k, "fast-effort", answers.fast_effort, Tier::Fast),
             ),
             ui::setting(
                 k,
                 "deep-effort-row",
-                "Deep answers",
+                tr("Detailed answers", "Ayrıntılı yanıtlar"),
                 None,
                 effort_control(k, "deep-effort", answers.deep_effort, Tier::Deep),
             ),
         ],
     );
 
-    let labels = SEARCH_MODES.map(|(_, label)| label);
-    let selected = SEARCH_MODES
+    let search_modes = [
+        (WebSearchMode::Off, tr("Off", "Kapalı")),
+        (WebSearchMode::Provider, tr("Provider", "Sağlayıcı")),
+        (WebSearchMode::Searxng, "SearXNG"),
+    ];
+    let labels = search_modes.map(|(_, label)| label);
+    let selected = search_modes
         .iter()
         .position(|(mode, _)| *mode == answers.web_search);
     let search = ui::card(
@@ -1358,14 +1886,20 @@ fn models_page(
             ui::setting(
                 k,
                 "search-mode",
-                "Look things up on the web",
-                Some("For new games, patches and exact numbers.".to_owned()),
+                tr("Search the web", "Web'de ara"),
+                Some(
+                    tr(
+                        "For new games, patches and exact numbers.",
+                        "Yeni oyunlar, yamalar ve kesin sayılar için.",
+                    )
+                    .to_owned(),
+                ),
                 el().key("web-search").child(
                     SegmentedControl::new(&labels, selected)
-                        .label("Web search")
+                        .label(tr("Web search", "Web araması"))
                         .fit()
-                        .on_pick(|settings: &mut Settings, index, _| {
-                            if let Some((mode, _)) = SEARCH_MODES.get(index) {
+                        .on_pick(move |settings: &mut Settings, index, _| {
+                            if let Some((mode, _)) = search_modes.get(index) {
                                 settings.set_web_search(*mode);
                             }
                         })
@@ -1379,32 +1913,42 @@ fn models_page(
     vec![
         ui::page_header(
             k,
-            "Models & answers",
-            "Which model answers each shortcut, and how hard it thinks.",
+            Page::Models.title(),
+            tr("Choose how Cue answers each shortcut.", "Cue'nun her kısayola nasıl yanıt vereceğini seçin."),
         ),
         col()
             .key("models-group")
             .w_full()
             .gap(8.0)
-            .child(text("Models").font(HEADING).color(k.c.text_muted))
+            .child(text(tr("Models", "Modeller")).font(HEADING).color(k.c.text_muted))
             .child(models)
             .child(ui::hint(
                 k,
-                "Cue only suggests models. Any model your keys reach that accepts images works.",
+                tr(
+                    "You can select any model available through your keys that accepts images.",
+                    "Anahtarlarınızla erişebildiğiniz, görsel kabul eden herhangi bir modeli seçebilirsiniz.",
+                ),
             )),
+        ui::group(
+            k,
+            "answers-group",
+            tr("Answers", "Yanıtlar"),
+            ui::card(k, "answers", [answer_language]),
+        ),
         col()
             .key("effort-group")
             .w_full()
             .gap(8.0)
-            .child(text("Thinking effort").font(HEADING).color(k.c.text_muted))
+            .child(text(tr("Thinking effort", "Düşünme düzeyi")).font(HEADING).color(k.c.text_muted))
             .child(effort)
             .child(ui::hint(
                 k,
-                "More effort gives more thorough answers, but takes longer and uses more \
-                 tokens. It applies to Claude, GPT and Gemini models; others use their own \
-                 default.",
+                tr(
+                    "Higher effort gives more thorough answers, takes longer and uses more tokens. This setting applies to Claude, GPT and Gemini.",
+                    "Daha yüksek düzey daha ayrıntılı yanıtlar verir, daha uzun sürer ve daha fazla belirteç kullanır. Bu ayar Claude, GPT ve Gemini için geçerlidir.",
+                ),
             )),
-        ui::group(k, "search-group", "Web search", search),
+        ui::group(k, "search-group", tr("Web search", "Web araması"), search),
     ]
 }
 
@@ -1413,13 +1957,16 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
     let profiles = config.games.iter().map(|game| {
         let mut details = vec![game.app.clone()];
         if let Some(title) = &game.title_contains {
-            details.push(format!("title contains “{title}”"));
+            details.push(format!(
+                "{} “{title}”",
+                tr("title contains", "başlıkta geçen metin")
+            ));
         }
         if game.fast_model.is_some() || game.deep_model.is_some() {
-            details.push("own models".into());
+            details.push(tr("custom models", "özel modeller").into());
         }
         if !game.notes.is_empty() {
-            details.push("notes".into());
+            details.push(tr("notes", "notlar").into());
         }
         let id = game.id.clone();
         ui::setting(
@@ -1427,7 +1974,7 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
             format!("game-{}", game.id),
             game.name.clone(),
             Some(details.join(" · ")),
-            Button::new("Edit")
+            Button::new(tr("Edit", "Düzenle"))
                 .variant(ButtonVariant::Outline)
                 .on_press(move |settings: &mut Settings| {
                     game_editor::edit_profile(&settings.hub, &id)
@@ -1448,7 +1995,7 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
                 format!("recent-{index}"),
                 recent.app.clone(),
                 (!recent.title.is_empty()).then(|| recent.title.clone()),
-                Button::new("Add profile")
+                Button::new(tr("Add profile", "Profil ekle"))
                     .variant(ButtonVariant::Contrast)
                     .on_press(move |settings: &mut Settings| {
                         game_editor::edit_window(&settings.hub, &app, &title)
@@ -1461,8 +2008,11 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
 
     let mut page = vec![ui::page_header(
         k,
-        "Games",
-        "A profile adds your notes to every question about a game, and can use its own models.",
+        Page::Games.title(),
+        tr(
+            "Use profiles to include your notes and choose models for specific games.",
+            "Oyunlara özel notlar ve modeller kullanmak için profil oluşturun.",
+        ),
     )];
     if config.games.is_empty() {
         page.push(ui::card(
@@ -1472,10 +2022,15 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
                 k,
                 "no-games",
                 &ui::GAMEPAD,
-                "No profiles yet",
+                tr("No profiles yet", "Henüz profil yok"),
                 format!(
-                    "Press {} in a game and it shows up here.",
-                    hotkeys::pretty(&config.hotkeys.ask)
+                    "{} {} {}",
+                    tr("Press", "Oyundayken"),
+                    hotkeys::pretty(&config.hotkeys.ask),
+                    tr(
+                        "in a game to see it here.",
+                        "tuşlarına basınca oyun burada görünür."
+                    )
                 ),
             )],
         ));
@@ -1483,7 +2038,7 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
         page.push(ui::group(
             k,
             "profiles-group",
-            "Your profiles",
+            tr("Your profiles", "Profilleriniz"),
             ui::card(k, "profiles", profiles),
         ));
     }
@@ -1491,7 +2046,7 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
         page.push(ui::group(
             k,
             "recent-group",
-            "Recently captured",
+            tr("Recent captures", "Son ekran görüntüleri"),
             ui::card(k, "recent", recent),
         ));
     }
@@ -1501,24 +2056,22 @@ fn games_page(k: &Kit, state: &AppState) -> Vec<El> {
 /// A small copy of the overlay over a stand-in for a game, so a theme and its opacity can
 /// be judged without leaving the window.
 /// `scale` is the text size setting's, so the mock panel grows and shrinks as the real one does.
-fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32, scale: f32) -> El {
+fn overlay_preview(
+    k: &Kit,
+    theme: &OverlayTheme,
+    opacity: f32,
+    scale: f32,
+    style: &cue_core::config::PanelOptions,
+) -> El {
     let s = |points: f32| points * scale;
-    let bar = |key: &str, width: f32, color: Color| {
-        el().key(key)
-            .w(s(width))
-            .h(s(6.0))
-            .radius(s(3.0))
-            .fill(color)
-    };
     let panel = col()
         .key("mock-panel")
-        .w(s(210.0))
+        .w(s(if style.wide { 260.0 } else { 210.0 }))
         .padding(s(10.0))
         .gap(s(8.0))
-        .radius(s(9.0))
+        .radius(s(if style.square_corners { 2.0 } else { 9.0 }))
         .fill(theme.background(opacity))
         .border(1.0, theme.border())
-        .shadow(6.0, 16.0, Color::BLACK.alpha(0.3))
         .child(
             row()
                 .key("mock-header")
@@ -1531,9 +2084,9 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32, scale: f
                         .color(theme.text()),
                 )
                 .child(
-                    text("fast")
+                    text(tr("Fast", "Hızlı"))
                         .font(rune::TextStyle::new(s(9.5), 400.0))
-                        .color(theme.muted()),
+                        .color(theme.accent()),
                 ),
         )
         .child(
@@ -1543,19 +2096,22 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32, scale: f
                     .radius(s(8.0))
                     .fill(theme.accent().alpha(0.2))
                     .child(
-                        text("How do I beat this boss?")
+                        text(tr("Which way now?", "Şimdi nereye gideyim?"))
                             .font(rune::TextStyle::new(s(10.0), 400.0))
                             .color(theme.text()),
                     ),
             ),
         )
         .child(
-            col()
-                .key("mock-answer")
-                .gap(s(5.0))
-                .child(bar("line-1", 176.0, theme.text().alpha(0.85)))
-                .child(bar("line-2", 150.0, theme.text().alpha(0.85)))
-                .child(bar("line-3", 96.0, theme.accent())),
+            text(tr(
+                "Go north. Cross the bridge and take the path on the left.",
+                "Kuzeye ilerle. Köprüyü geçince soldaki patikayı takip et.",
+            ))
+            .key("mock-answer")
+            .w_full()
+            .wrap()
+            .font(rune::TextStyle::new(s(10.0), 400.0))
+            .color(theme.text()),
         )
         .child(
             el().key("mock-input")
@@ -1563,8 +2119,20 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32, scale: f
                 .h(s(22.0))
                 .radius(s(6.0))
                 .fill(theme.text().alpha(0.07))
-                .border(1.0, theme.border()),
+                .border(1.0, theme.accent().alpha(0.7))
+                .px(s(6.0))
+                .center()
+                .child(
+                    text(tr("Ask a follow-up…", "Devamını sor…"))
+                        .font(rune::TextStyle::new(s(9.5), 400.0))
+                        .color(theme.muted()),
+                ),
         );
+    let panel = if style.performance {
+        panel
+    } else {
+        panel.shadow(6.0, 16.0, Color::BLACK.alpha(0.3))
+    };
     // A sky, a sun and two hills: enough going on behind the panel to show how much of the
     // game a given opacity lets through.
     el().key("preview")
@@ -1609,10 +2177,10 @@ fn overlay_preview(k: &Kit, theme: &'static OverlayTheme, opacity: f32, scale: f
 }
 
 fn text_size_control(k: &Kit, current: TextSize) -> El {
-    let labels = TextSize::ALL.map(TextSize::label);
+    let labels = TextSize::ALL.map(text_size_label);
     let selected = TextSize::ALL.iter().position(|size| *size == current);
     SegmentedControl::new(&labels, selected)
-        .label("Overlay text size")
+        .label(tr("Overlay text size", "Oyun panelinin yazı boyutu"))
         .fit()
         .on_pick(|settings: &mut Settings, index, _| {
             if let Some(size) = TextSize::ALL.get(index) {
@@ -1622,17 +2190,59 @@ fn text_size_control(k: &Kit, current: TextSize) -> El {
         .build(k)
 }
 
+fn accent_picker(k: &Kit, config: &Config) -> El {
+    let base = themes::find(&config.overlay.theme);
+    let options = [
+        ("", tr("Theme default", "Temaya göre")),
+        ("sky", tr("Sky", "Gök mavisi")),
+        ("mint", tr("Mint", "Nane")),
+        ("gold", tr("Gold", "Altın")),
+        ("rose", tr("Rose", "Gül")),
+        ("lilac", tr("Lilac", "Leylak")),
+    ];
+    let current = options
+        .iter()
+        .find(|(id, _)| *id == config.panel.accent)
+        .copied()
+        .unwrap_or(options[0]);
+    let dots = options.into_iter().map(|(id, name)| {
+        let selected = current.0 == id;
+        let accent = base.with_accent(id).accent();
+        el().key(format!("accent-{id}"))
+            .role("button")
+            .label(name)
+            .size(26.0, 26.0)
+            .radius(13.0)
+            .center()
+            .focusable(true)
+            .focus_ring(2.0, 2.0, accent)
+            .cursor(Cursor::Pointer)
+            .border(1.5, if selected { accent } else { k.c.border_muted })
+            .on_press(move |settings: &mut Settings| {
+                settings.edit_panel(|panel| panel.accent = id.into())
+            })
+            .child(el().size(16.0, 16.0).radius(8.0).fill(accent))
+    });
+    ui::setting(
+        k,
+        "accent",
+        tr("Accent color", "Vurgu rengi"),
+        Some(current.1.into()),
+        row().gap(6.0).items_center().children(dots),
+    )
+}
+
 fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
     let config = &state.config;
     let overlay = &config.overlay;
-    let current = themes::find(&overlay.theme);
+    let current = themes::find(&overlay.theme).with_accent(&config.panel.accent);
     let percent = (overlay.opacity() * 100.0).round();
     let swatches = THEMES.iter().map(|theme| {
         let selected = theme.id == current.id;
         row()
             .key(format!("theme-{}", theme.id))
             .role("button")
-            .label(theme.name)
+            .label(theme.label())
             .focusable(true)
             .items_center()
             .gap(8.0)
@@ -1652,7 +2262,7 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
             .press_scale(0.97)
             .on_press_tx(move |settings: &mut Settings, tx| settings.set_theme(theme.id, tx))
             .child(el().size(12.0, 12.0).radius(6.0).fill(theme.accent()))
-            .child(text(theme.name).font(BODY).color(theme.text()))
+            .child(text(theme.label()).font(BODY).color(theme.text()))
     });
     let look = ui::card(
         k,
@@ -1661,7 +2271,7 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
             ui::stacked(
                 k,
                 "theme-row",
-                "Theme",
+                tr("Theme", "Tema"),
                 None,
                 row()
                     .key("themes")
@@ -1670,15 +2280,24 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
                     .gap(8.0)
                     .children(swatches),
             ),
+            accent_picker(k, config),
+            ui::setting(k, "panel-width", tr("Panel width", "Panel genişliği"), None,
+                SegmentedControl::new(&[tr("Standard", "Standart"),tr("Wide", "Geniş")], Some(usize::from(config.panel.wide)))
+                    .label(tr("Panel width", "Panel genişliği")).fit()
+                    .on_pick(|settings: &mut Settings, index, _| settings.edit_panel(|panel| panel.wide = index == 1)).build(k)),
+            ui::setting(k, "panel-radius", tr("Corners","Köşeler"), None,
+                SegmentedControl::new(&[tr("Rounded","Yuvarlak"),tr("Square","Köşeli")], Some(usize::from(config.panel.square_corners)))
+                    .label(tr("Corners","Köşeler")).fit()
+                    .on_pick(|settings: &mut Settings, index, _| settings.edit_panel(|panel| panel.square_corners = index == 1)).build(k)),
             ui::stacked(
                 k,
                 "opacity-row",
-                format!("Background opacity · {percent}%"),
-                Some("Lower lets more of the game show through.".to_owned()),
+                format!("{} · {percent}%", tr("Background opacity", "Arka plan opaklığı")),
+                Some(tr("Lower opacity makes more of the game visible.", "Opaklığı düşürünce oyun panelin arkasından daha çok görünür.").to_owned()),
                 Slider::new("opacity", overlay.opacity())
                     .range(OverlaySettings::MIN_OPACITY..=1.0)
                     .step(0.05)
-                    .label("Overlay background opacity")
+                    .label(tr("Overlay background opacity", "Oyun paneli arka plan opaklığı"))
                     .hide_label()
                     .fill()
                     .on_change(|settings: &mut Settings, opacity, done| {
@@ -1689,10 +2308,12 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
             ui::stacked(
                 k,
                 "text-size-row",
-                "Text size",
+                tr("Text size", "Yazı boyutu"),
                 Some(
-                    "Scales the whole panel along with its text, on top of your system's \
-                     text size."
+                    tr(
+                        "Changes the size of the panel and its text relative to your system settings.",
+                        "Paneli ve yazıyı sistem ayarlarınıza göre ölçekler.",
+                    )
                         .to_owned(),
                 ),
                 text_size_control(k, overlay.text_size),
@@ -1703,17 +2324,41 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
         k,
         "behaviour",
         [
+            ui::setting(k, "performance", tr("Performance mode","Performans modu"),
+                Some(tr("Limit new captures to 1280 px, group streamed text and turn off panel shadows. Small text may be harder to read.",
+                "Yeni görüntülerin uzun kenarını 1280 pikselle sınırlar, yanıtı gruplar halinde gösterir ve gölgeyi kapatır. Küçük yazıları okumak zorlaşabilir.").into()),
+                Switch::new(config.panel.performance).label(tr("Performance mode","Performans modu")).hide_label()
+                    .on_toggle(|settings: &mut Settings| settings.edit_panel(|panel| panel.performance = !panel.performance)).build(k)),
+            ui::setting(
+                k,
+                "compact",
+                tr("Shrink the panel when returning to the game", "Oyuna dönünce paneli küçült"),
+                Some(
+                    tr(
+                        "Leaves a small panel over the game. Use your shortcut to reopen the answer.",
+                        "Oyunun üzerinde küçük bir panel kalır. Yanıtı yeniden açmak için kısayolu kullanın.",
+                    )
+                    .to_owned(),
+                ),
+                Switch::new(overlay.compact)
+                    .label(tr("Shrink the panel when returning to the game", "Oyuna dönünce paneli küçült"))
+                    .hide_label()
+                    .on_toggle(Settings::toggle_compact)
+                    .build(k),
+            ),
             ui::setting(
                 k,
                 "click-through",
-                "Let clicks pass through",
+                tr("Let clicks pass through", "Tıklamaları oyuna ilet"),
                 Some(
-                    "On while you play, so the overlay never eats a click meant for the game. \
-                     Asking a question turns it off until you go back to the game."
+                    tr(
+                        "Sends clicks to the game while you play. The panel takes clicks while you ask a question.",
+                        "Oynarken tıklamalar oyuna iletilir. Soru sorarken panel tıklamaları alır.",
+                    )
                         .to_owned(),
                 ),
                 Switch::new(state.overlay_click_through)
-                    .label("Let clicks pass through the overlay")
+                    .label(tr("Let clicks pass through the overlay", "Tıklamaları panelden oyuna ilet"))
                     .hide_label()
                     .on_toggle(|settings: &mut Settings| {
                         settings.hub.overlay().update(|overlay, _| {
@@ -1726,9 +2371,9 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
             ui::setting(
                 k,
                 "show-overlay",
-                "Show the overlay",
-                Some("If you hid it with Esc and want to see where it sits.".to_owned()),
-                Button::new("Show")
+                tr("Show overlay", "Paneli göster"),
+                Some(tr("See where the panel sits on your screen.", "Panelin ekrandaki konumunu görün.").to_owned()),
+                Button::new(tr("Show", "Göster"))
                     .variant(ButtonVariant::Outline)
                     .on_press(Settings::show_overlay)
                     .build(k),
@@ -1739,13 +2384,21 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
     vec![
         ui::page_header(
             k,
-            "Overlay",
-            "The panel that floats over your game. Drag it by its header to move it; Cue \
-             remembers where you leave it.",
+            Page::Overlay.title(),
+            tr(
+                "Drag the top of the panel to move it. Cue remembers its position.",
+                "Paneli üst kısmından tutup sürükleyin. Cue konumunu kaydeder.",
+            ),
         ),
-        overlay_preview(k, current, overlay.opacity(), overlay.text_size.scale()),
-        ui::group(k, "look-group", "Look", look),
-        ui::group(k, "behaviour-group", "Behaviour", behaviour),
+        overlay_preview(
+            k,
+            &current,
+            overlay.opacity(),
+            overlay.text_size.scale(),
+            &config.panel,
+        ),
+        ui::group(k, "look-group", tr("Appearance", "Görünüm"), look),
+        ui::group(k, "behaviour-group", tr("Behaviour", "Davranış"), behaviour),
     ]
 }
 
@@ -1759,30 +2412,74 @@ fn recorder(k: &Kit, settings: &Settings, index: usize, key: &str, label: &str) 
     .label(label)
     .width(220.0)
     .on_change(move |settings: &mut Settings, shortcut, _| settings.change_hotkey(press, shortcut))
-    .error_message(move |err, shortcut| match (err, shortcut) {
-        (ShortcutError::NotRunning, _) => "Cue isn't listening for shortcuts yet.".to_owned(),
-        (_, None) => "Cue needs this one. Record other keys to change it.".to_owned(),
-        _ => shortcut_error_message(err, shortcut),
-    })
+    .error_message(shortcut_recording_error)
     .build(k)
+}
+
+fn shortcut_recording_error(err: &ShortcutError, shortcut: Option<&Shortcut>) -> String {
+    let message = match (err, shortcut) {
+        (ShortcutError::NotRunning, _) => tr(
+            "Cue isn't listening for shortcuts yet.",
+            "Cue henüz kısayolları dinlemiyor.",
+        ),
+        (ShortcutError::InvalidAccelerator(_), Some(shortcut))
+            if shortcut.require_modifier().is_err() =>
+        {
+            tr(
+                "Add a modifier or choose an F key.",
+                "Ctrl, Alt veya Cmd ekleyin ya da bir F tuşu seçin.",
+            )
+        }
+        (ShortcutError::InvalidAccelerator(_), _) => tr(
+            "That key can't be part of a shortcut.",
+            "Bu tuş kısayolda kullanılamaz.",
+        ),
+        (_, None) => tr(
+            "This shortcut is required. Record different keys to change it.",
+            "Bu kısayol zorunlu. Değiştirmek için farklı tuşlar kaydedin.",
+        ),
+        (ShortcutError::Conflict, _) => tr(
+            "This shortcut is already in use.",
+            "Bu kısayol zaten kullanımda.",
+        ),
+        (ShortcutError::Unsupported, _) => tr(
+            "This desktop doesn't support global shortcuts.",
+            "Bu masaüstü genel kısayolları desteklemiyor.",
+        ),
+        (ShortcutError::PermissionDenied, _) => tr(
+            "Permission to use this shortcut was denied.",
+            "Bu kısayolu kullanma izni reddedildi.",
+        ),
+        _ => tr("Couldn't register this shortcut.", "Kısayol atanamadı."),
+    };
+    message.to_owned()
 }
 
 fn shortcuts_page(k: &Kit, settings: &Settings) -> Vec<El> {
     let rows = [
         (
             "ask-hotkey",
-            "Quick answer",
-            "Captures the game and asks the fast model.",
+            tr("Quick answer", "Hızlı yanıt"),
+            tr(
+                "Captures the game and uses the fast model.",
+                "Oyunun ekran görüntüsünü alır ve hızlı modeli kullanır.",
+            ),
         ),
         (
             "ask-deep-hotkey",
-            "Deeper answer",
-            "Captures the game and asks the deep model.",
+            tr("Detailed answer", "Ayrıntılı yanıt"),
+            tr(
+                "Captures the game and uses the detailed model.",
+                "Oyunun ekran görüntüsünü alır ve ayrıntılı modeli kullanır.",
+            ),
         ),
         (
             "show-hotkey",
-            "Bring back the last answer",
-            "Shows the overlay again, without a new capture. Optional.",
+            tr("Reopen the last answer", "Son yanıtı yeniden aç"),
+            tr(
+                "Reuses the previous capture. Optional.",
+                "Önceki ekran görüntüsünü kullanır. İsteğe bağlıdır.",
+            ),
         ),
     ];
     let recorders = rows
@@ -1805,8 +2502,17 @@ fn shortcuts_page(k: &Kit, settings: &Settings) -> Vec<El> {
             .collect::<Vec<_>>()
             .join("\n");
         Callout::danger()
-            .title("Not every shortcut is working")
-            .description(format!("{list}\nRecord other keys for it below."))
+            .title(tr(
+                "Some shortcuts are unavailable",
+                "Bazı kısayollar kullanılamıyor",
+            ))
+            .description(format!(
+                "{list}\n{}",
+                tr(
+                    "Record different keys below.",
+                    "Aşağıdan farklı tuşlar kaydedin."
+                )
+            ))
             .build(k)
             .key("hotkey-problems")
             .transition(ui::rise())
@@ -1814,19 +2520,24 @@ fn shortcuts_page(k: &Kit, settings: &Settings) -> Vec<El> {
 
     let mut page = vec![ui::page_header(
         k,
-        "Shortcuts",
-        "They work while the game has focus. Click one, then press the keys you want.",
+        Page::Shortcuts.title(),
+        tr(
+            "Shortcuts work while the game has focus. To change one, click it and press the new keys.",
+            "Kısayollar oyun odaktayken çalışır. Değiştirmek istediğiniz kısayola tıklayıp yeni tuşlara basın.",
+        ),
     )];
     page.extend(problems);
     page.push(ui::card(k, "recorders", recorders));
     page.push(ui::hint(
         k,
-        "A shortcut needs Ctrl, Alt or Cmd, unless it's an F key. Esc cancels recording, and \
-         Backspace clears an optional shortcut.",
+        tr(
+            "Use Ctrl, Alt or Cmd, or an F key. Esc cancels recording. Backspace clears an optional shortcut.",
+            "Ctrl, Alt veya Cmd ile bir tuş kullanın ya da bir F tuşu seçin. Esc kaydı iptal eder. Geri silme tuşu isteğe bağlı kısayolu temizler.",
+        ),
     ));
     page.push(
         row().key("hotkey-actions").child(
-            Button::new("Reset to defaults")
+            Button::new(tr("Reset to defaults", "Varsayılanlara dön"))
                 .variant(ButtonVariant::Outline)
                 .on_press(Settings::reset_hotkeys)
                 .build(k),
@@ -1838,12 +2549,16 @@ fn shortcuts_page(k: &Kit, settings: &Settings) -> Vec<El> {
 /// Installs the release, or opens its download page when this copy can't update itself.
 fn update_button(k: &Kit, release: &Release, blocked: bool) -> El {
     if blocked {
-        return Button::new(format!("Download Cue {}", release.version))
-            .variant(ButtonVariant::Contrast)
-            .on_press_tx(|settings: &mut Settings, tx| settings.open_url(RELEASES_URL, tx))
-            .build(k);
+        return Button::new(
+            tr("Download Cue {version}", "Cue {version} sürümünü indir")
+                .replace("{version}", &release.version),
+        )
+        .variant(ButtonVariant::Contrast)
+        .on_press_tx(|settings: &mut Settings, tx| settings.open_url(RELEASES_URL, tx))
+        .build(k);
     }
-    let label = format!("Update to {}", release.version);
+    let label = tr("Update to {version}", "{version} sürümüne güncelle")
+        .replace("{version}", &release.version);
     let release = release.clone();
     Button::new(label)
         .variant(ButtonVariant::Contrast)
@@ -1859,17 +2574,28 @@ fn update_banner(k: &Kit, status: &UpdateStatus) -> Option<El> {
             let notes_url = release.notes_url.clone();
             let description = match blocker {
                 Some(reason) => format!(
-                    "You have {}. {reason} Download the new version from GitHub instead.",
+                    "{reason} {}",
+                    tr(
+                        "You can download the new version from GitHub.",
+                        "Yeni sürümü GitHub'dan indirebilirsiniz.",
+                    ),
+                ),
+                None => format!(
+                    "{} {}.",
+                    tr("Your version is", "Mevcut sürüm:"),
                     update::CURRENT_VERSION
                 ),
-                None => format!("You have {}.", update::CURRENT_VERSION),
             };
             Callout::info()
-                .title(format!("Cue {} is available", release.version))
+                .title(format!(
+                    "Cue {} {}",
+                    release.version,
+                    tr("is available", "yayınlandı")
+                ))
                 .description(description)
                 .action(update_button(k, release, blocker.is_some()))
                 .action(
-                    Button::new("What's new")
+                    Button::new(tr("What's new", "Yenilikler"))
                         .variant(ButtonVariant::Ghost)
                         .on_press_tx(move |settings: &mut Settings, tx| {
                             settings.open_url(&notes_url, tx)
@@ -1879,15 +2605,23 @@ fn update_banner(k: &Kit, status: &UpdateStatus) -> Option<El> {
         }
         UpdateStatus::Installing(release) => Callout::info()
             .leading(Spinner::new().size(14.0).build(k))
-            .title(format!("Installing Cue {}…", release.version)),
-        UpdateStatus::Restarting(release) => {
-            Callout::success().title(format!("Cue {} is installed. Restarting…", release.version))
-        }
+            .title(
+                tr("Installing Cue {version}…", "Cue {version} yükleniyor…")
+                    .replace("{version}", &release.version),
+            ),
+        UpdateStatus::Restarting(release) => Callout::success().title(format!(
+            "Cue {} {}",
+            release.version,
+            tr(
+                "is installed. Restarting…",
+                "yüklendi. Yeniden başlatılıyor…"
+            )
+        )),
         UpdateStatus::Failed {
             release: Some(release),
             error,
         } => Callout::danger()
-            .title("The update didn't install")
+            .title(tr("The update didn't install", "Güncelleme yüklenemedi"))
             .description(error.clone())
             .action(update_button(k, release, blocker.is_some())),
         _ => return None,
@@ -1898,18 +2632,45 @@ fn update_banner(k: &Kit, status: &UpdateStatus) -> Option<El> {
 fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
     let settings = state.config.updates;
     let (status, status_color) = match &state.update {
-        UpdateStatus::Checking => ("Checking for updates…".to_owned(), k.c.text_muted),
-        UpdateStatus::UpToDate => ("You have the latest version.".to_owned(), k.c.success.fg),
+        UpdateStatus::Checking => (
+            tr("Checking for updates…", "Güncellemeler denetleniyor…").to_owned(),
+            k.c.text_muted,
+        ),
+        UpdateStatus::UpToDate => (
+            tr(
+                "You have the latest version.",
+                "En yeni sürümü kullanıyorsunuz.",
+            )
+            .to_owned(),
+            k.c.success.fg,
+        ),
         UpdateStatus::Failed {
             release: None,
             error,
-        } => (error.clone(), k.c.danger.fg),
+        } => (
+            format!(
+                "{} {error}",
+                tr(
+                    "Couldn't check for updates.",
+                    "Güncellemeler denetlenemedi."
+                )
+            ),
+            k.c.danger.fg,
+        ),
         UpdateStatus::Available(release) => (
-            format!("Cue {} is available.", release.version),
+            format!(
+                "Cue {} {}.",
+                release.version,
+                tr("is available", "yayınlandı")
+            ),
             k.c.info.fg,
         ),
         _ => (
-            "Cue asks GitHub for new releases; nothing about you is sent.".to_owned(),
+            tr(
+                "Cue checks GitHub for new releases.",
+                "Cue yeni sürümleri GitHub üzerinden denetler.",
+            )
+            .to_owned(),
             k.c.text_muted,
         ),
     };
@@ -1924,7 +2685,7 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
             .child(Spinner::new().size(14.0).build(k))
     } else {
         row().key("check").child(
-            Button::new("Check now")
+            Button::new(tr("Check now", "Şimdi denetle"))
                 .variant(ButtonVariant::Outline)
                 .on_press(|settings: &mut Settings| updates::check(false, &settings.hub))
                 .build(k),
@@ -1961,10 +2722,13 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
             ui::setting(
                 k,
                 "check-on-startup",
-                "Check when Cue starts",
+                tr("Check when Cue starts", "Cue açıldığında denetle"),
                 None,
                 Switch::new(settings.checks_on_startup())
-                    .label("Check for updates when Cue starts")
+                    .label(tr(
+                        "Check for updates when Cue starts",
+                        "Cue açıldığında güncellemeleri denetle",
+                    ))
                     .hide_label()
                     .disabled(settings.install_automatically)
                     .on_toggle(|settings: &mut Settings| {
@@ -1977,17 +2741,31 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
             ui::setting(
                 k,
                 "install-automatically",
-                "Install updates automatically",
+                tr(
+                    "Install updates automatically",
+                    "Güncellemeleri otomatik yükle",
+                ),
                 Some(match blocker {
                     Some(reason) => {
-                        format!("{reason} New versions can be downloaded from GitHub.")
+                        format!(
+                            "{reason} {}",
+                            tr(
+                                "You can download new versions from GitHub.",
+                                "Yeni sürümleri GitHub'dan indirebilirsiniz."
+                            )
+                        )
                     }
-                    None => "Downloads the new version when Cue starts, checks it against the \
-                             release's checksums and restarts into it."
-                        .to_owned(),
+                    None => tr(
+                        "When Cue starts, it downloads the new version, verifies it and restarts.",
+                        "Cue açıldığında yeni sürümü indirir, doğrular ve yeniden başlar.",
+                    )
+                    .to_owned(),
                 }),
                 Switch::new(settings.install_automatically)
-                    .label("Install updates automatically when Cue starts")
+                    .label(tr(
+                        "Install updates automatically when Cue starts",
+                        "Cue açıldığında güncellemeleri otomatik yükle",
+                    ))
                     .hide_label()
                     // Still lets it be turned off, which also frees "check when Cue starts".
                     .disabled(blocker.is_some() && !settings.install_automatically)
@@ -2003,23 +2781,39 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
 
     let dir = Config::log_dir();
     let location = dir.as_ref().map_or_else(
-        || "This system has no log directory.".to_owned(),
-        |dir| format!("Kept for a week in {}", dir.display()),
+        || {
+            tr(
+                "This system has no log directory.",
+                "Bu sistemde günlük klasörü yok.",
+            )
+            .to_owned()
+        },
+        |dir| {
+            format!(
+                "{} {}",
+                tr(
+                    "Kept for one week in",
+                    "Bir hafta süreyle saklandığı klasör"
+                ),
+                dir.display()
+            )
+        },
     );
     let logs = ui::setting(
         k,
         "logs",
-        "Logs",
+        tr("Logs", "Günlükler"),
         Some(location),
         match dir {
-            Some(dir) => Button::new("Open folder")
+            Some(dir) => Button::new(tr("Open folder", "Klasörü aç"))
                 .variant(ButtonVariant::Outline)
                 .on_press_tx(move |settings: &mut Settings, tx| {
                     // The folder only exists once something has been logged.
                     let _ = std::fs::create_dir_all(&dir);
                     if let Err(err) = tx.open_path(&dir) {
                         settings.tell(Notice::Error(format!(
-                            "Couldn't open the log folder: {err}"
+                            "{} {err}",
+                            tr("Couldn't open the log folder.", "Günlük klasörü açılamadı.")
                         )));
                     }
                 })
@@ -2035,13 +2829,15 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
             ui::setting(
                 k,
                 "report",
-                "Something not working?",
+                tr("Report an issue", "Sorun bildir"),
                 Some(
-                    "Attach the latest log to your report. Logs never contain API keys, \
-                     screenshots, questions, answers or window titles."
+                    tr(
+                        "Attach the latest log to your report. Logs omit API keys, screenshots, questions, answers and window titles.",
+                        "Son günlüğü bildiriminize ekleyin. Günlükler API anahtarlarını, ekran görüntülerini, soruları, yanıtları ve pencere başlıklarını içermez.",
+                    )
                         .to_owned(),
                 ),
-                Button::new("Report a bug")
+                Button::new(tr("Report a bug", "Hata bildir"))
                     .variant(ButtonVariant::Outline)
                     .on_press_tx(|settings: &mut Settings, tx| {
                         settings.open_url(BUG_REPORT_URL, tx)
@@ -2054,12 +2850,19 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
     vec![
         ui::page_header(
             k,
-            "About",
-            "Cue is open source. Your keys and your questions stay between you and your \
-             provider.",
+            Page::About.title(),
+            tr(
+                "Cue is open source. Your questions go directly to your chosen provider.",
+                "Cue açık kaynaklıdır. Sorularınız doğrudan seçtiğiniz sağlayıcıya gider.",
+            ),
         ),
-        ui::group(k, "updates-group", "Updates", updates),
-        ui::group(k, "help-group", "Troubleshooting", help),
+        ui::group(k, "updates-group", tr("Updates", "Güncellemeler"), updates),
+        ui::group(
+            k,
+            "help-group",
+            tr("Troubleshooting", "Sorun giderme"),
+            help,
+        ),
     ]
 }
 
@@ -2076,18 +2879,30 @@ pub fn view(settings: &Settings, _: &mut Cx<Settings>) -> El {
         Page::Providers => providers_page(k, &mut layer, settings, config),
         Page::Models => models_page(k, &mut layer, settings, &state, &setup),
         Page::Games => games_page(k, &state),
+        Page::History => history::page(k, settings, &state),
         Page::Overlay => overlay_page(k, &state),
         Page::Shortcuts => shortcuts_page(k, settings),
+        Page::Usage => usage::page(k, &mut layer, settings, &state),
         Page::About => about_page(k, &state),
     };
     let scroll = col()
-        .key("scroll")
+        .key(
+            if settings.page == Page::History && settings.history_view.reading() {
+                "reader-scroll"
+            } else {
+                "scroll"
+            },
+        )
         .w_full()
         .h_full()
         .px(28.0)
         .pt(8.0)
         .pb(28.0)
-        .gap(20.0)
+        .gap(if matches!(settings.page, Page::Usage) {
+            14.0
+        } else {
+            20.0
+        })
         .scroll(ScrollSpec::default())
         .children(sections);
     // Keyed by its page, so going to another one mounts a new page, which rises in.
@@ -2151,6 +2966,7 @@ pub fn spec() -> AppSpec<Settings> {
             ("start", |settings: &mut Settings| {
                 settings.page = Page::Start
             }),
+            ("home", home_scene),
             ("providers", |settings: &mut Settings| {
                 settings.page = Page::Providers
             }),
@@ -2166,12 +2982,101 @@ pub fn spec() -> AppSpec<Settings> {
             ("shortcuts", |settings: &mut Settings| {
                 settings.page = Page::Shortcuts
             }),
+            ("usage", usage::scene),
+            ("history", history::scene),
+            ("history-search", history::search_scene),
+            ("history-empty", |settings: &mut Settings| {
+                settings.page = Page::History
+            }),
+            ("history-reader", history::reader_scene),
+            ("custom", |settings: &mut Settings| {
+                settings.page = Page::Overlay;
+                let mut state = settings.hub.state();
+                state.config.panel.accent = "mint".into();
+                state.config.panel.wide = true;
+                state.config.panel.performance = true;
+                state.config.overlay.theme = "ocean".into();
+            }),
+            ("usage-empty", |settings: &mut Settings| {
+                settings.page = Page::Usage
+            }),
+            ("evren", |settings: &mut Settings| {
+                settings.page = Page::Providers;
+                settings.new_kind = ProviderKind::Evren;
+            }),
+            ("evren-ready", |settings: &mut Settings| {
+                settings.page = Page::Providers;
+                settings.new_kind = ProviderKind::Evren;
+                let id = "evren-preview".to_owned();
+                let mut state = settings.hub.state();
+                state.config.accounts.push(ProviderAccount {
+                    id: id.clone(),
+                    kind: ProviderKind::Evren,
+                    label: None,
+                    base_url: None,
+                });
+                state.models.insert(
+                    id.clone(),
+                    vec![ModelInfo {
+                        id: "qwen3-vl-30b".into(),
+                        display_name: None,
+                        vision: Some(true),
+                    }],
+                );
+                settings.model_status.insert(id, ModelStatus::Loaded(1));
+            }),
+            ("ollama", |settings: &mut Settings| {
+                settings.page = Page::Providers;
+                settings.new_kind = ProviderKind::Ollama;
+            }),
             ("about", |settings: &mut Settings| {
                 settings.page = Page::About
             }),
         ],
         ..AppSpec::new("Cue", (800.0, 640.0), detached, view)
     }
+}
+
+/// A configured Home preview that never loads models or writes settings.
+fn home_scene(settings: &mut Settings) {
+    use cue_core::{GameProfile, ModelRef};
+
+    settings.page = Page::Start;
+    let mut state = settings.hub.state();
+    let account = ProviderAccount {
+        id: "preview-account".into(),
+        kind: ProviderKind::Anthropic,
+        label: None,
+        base_url: None,
+    };
+    let model = |id: &str| ModelRef {
+        account_id: account.id.clone(),
+        model: id.into(),
+    };
+    let config = &mut state.config;
+    config.fast_model = Some(model("claude-haiku"));
+    config.deep_model = Some(model("claude-sonnet"));
+    config.games.push(GameProfile {
+        name: "Dota 2".into(),
+        ..GameProfile::for_window("dota2.exe", "Dota 2")
+    });
+    config.has_answered = true;
+    state.models.insert(
+        account.id.clone(),
+        [
+            ("claude-haiku", "Claude Haiku"),
+            ("claude-sonnet", "Claude Sonnet"),
+        ]
+        .into_iter()
+        .map(|(id, name)| ModelInfo {
+            id: id.into(),
+            display_name: Some(name.into()),
+            vision: Some(true),
+        })
+        .collect(),
+    );
+    state.config.accounts.push(account);
+    state.remember_window("dota2.exe", "Dota 2");
 }
 
 /// Settings that aren't connected to the other windows. `main` always supplies the real

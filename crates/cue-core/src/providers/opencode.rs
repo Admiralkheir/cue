@@ -230,6 +230,7 @@ mod tests {
         let conversation = Conversation {
             id: "conversation-1".into(),
             system: String::new(),
+            image_turn: 0,
             image: Some(EncodedFrame {
                 width: 1,
                 height: 1,
@@ -292,6 +293,7 @@ mod tests {
         let conversation = Conversation {
             id: "conversation-1".into(),
             system: String::new(),
+            image_turn: 0,
             image: None,
             turns: vec![Turn {
                 role: Role::User,
@@ -341,6 +343,7 @@ mod tests {
         let conversation = Conversation {
             id: "conversation-1".into(),
             system: String::new(),
+            image_turn: 0,
             image: None,
             turns: vec![Turn {
                 role: Role::User,
@@ -375,6 +378,7 @@ mod tests {
         let conversation = Conversation {
             id: "conversation-1".into(),
             system: String::new(),
+            image_turn: 0,
             image: None,
             turns: Vec::new(),
         };

@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use cue_core::{AccountModels, Config, ModelInfo, ModelRef};
 use rune_kit::SelectOption;
 
+use crate::i18n::{account_label, tr};
+
 /// Stands between the account and the model in a choice's id. Neither can contain it.
 const ID_SEPARATOR: char = '\u{1f}';
 /// The id of the entry that falls back to the global pick.
@@ -83,12 +85,12 @@ pub fn choices(
                     };
                     let name = model.display_name.as_deref().unwrap_or(&model.id);
                     let badge = if recommended == Some(&value) {
-                        " (recommended)"
+                        tr(" (recommended)", " (önerilen)")
                     } else {
                         ""
                     };
                     ModelChoice {
-                        title: format!("{name} · {}{badge}", entry.account.display_name()),
+                        title: format!("{name} · {}{badge}", account_label(entry.account)),
                         value: Some(value),
                     }
                 })
@@ -99,7 +101,10 @@ pub fn choices(
 /// A first entry that falls back to the global pick, described as `default_label`.
 pub fn default_choice(default_label: &str) -> ModelChoice {
     ModelChoice {
-        title: format!("Use the default ({default_label})"),
+        title: format!(
+            "{} ({default_label})",
+            tr("Use the default", "Varsayılanı kullan")
+        ),
         value: None,
     }
 }

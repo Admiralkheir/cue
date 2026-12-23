@@ -3,6 +3,7 @@
 use cue_core::update::{self, Release};
 
 use crate::app_state::Hub;
+use crate::i18n::tr;
 
 /// Where the update check stands, in `AppState::update`.
 #[derive(Debug, Clone, Default)]
@@ -79,7 +80,10 @@ pub fn check(install_if_newer: bool, hub: &Hub) {
             set_status(
                 UpdateStatus::Failed {
                     release: None,
-                    error: format!("Couldn't check for updates: {err}"),
+                    error: format!(
+                        "{}: {err}",
+                        tr("Couldn't check for updates", "Güncellemeler denetlenemedi")
+                    ),
                 },
                 &hub,
             );
@@ -110,7 +114,11 @@ pub fn install(release: Release, hub: &Hub) {
                 tracing::error!("couldn't install the update: {err}");
                 set_status(
                     UpdateStatus::Failed {
-                        error: format!("Couldn't install Cue {}: {err}", release.version),
+                        error: format!(
+                            "{} Cue {}: {err}",
+                            tr("Couldn't install", "Yüklenemedi:"),
+                            release.version
+                        ),
                         release: Some(release),
                     },
                     &hub,
@@ -129,9 +137,16 @@ pub fn install(release: Release, hub: &Hub) {
                 set_status(
                     UpdateStatus::Failed {
                         error: format!(
-                            "Cue {} is installed but couldn't restart ({err}). It runs \
-                             the next time you open Cue.",
-                            release.version
+                            "Cue {} {} ({err}). {}",
+                            release.version,
+                            tr(
+                                "is installed but couldn't restart",
+                                "yüklendi ancak yeniden başlatılamadı"
+                            ),
+                            tr(
+                                "It runs the next time you open Cue.",
+                                "Yeni sürüm bir sonraki açılışta kullanılacak."
+                            )
                         ),
                         release: None,
                     },
