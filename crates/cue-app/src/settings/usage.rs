@@ -490,6 +490,7 @@ pub(super) fn scene(settings: &mut Settings) {
             model,
             &Usage {
                 input_tokens: input,
+                cached_input_tokens: 0,
                 output_tokens: output,
                 web_searches: searches,
             },

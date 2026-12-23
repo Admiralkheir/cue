@@ -183,6 +183,8 @@ fn read_stream(
         let metadata = &chunk["usageMetadata"];
         if let Some(prompt) = metadata["promptTokenCount"].as_u64() {
             usage.input_tokens = prompt;
+            // Gemini caches repeated prefixes on its own and counts them in the prompt.
+            usage.cached_input_tokens = metadata["cachedContentTokenCount"].as_u64().unwrap_or(0);
             // Thinking is billed as output, too.
             usage.output_tokens = metadata["candidatesTokenCount"].as_u64().unwrap_or(0)
                 + metadata["thoughtsTokenCount"].as_u64().unwrap_or(0);
@@ -309,7 +311,7 @@ mod tests {
         let server = MockServer::start(vec![sse(&[
             r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"weighing it","thought":true}]}}]}"#,
             r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"It has "}]}}]}"#,
-            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"the key."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1800,"candidatesTokenCount":12,"thoughtsTokenCount":40}}"#,
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"the key."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1800,"cachedContentTokenCount":1500,"candidatesTokenCount":12,"thoughtsTokenCount":40}}"#,
         ])]);
         let client = Gemini::new(format!("{}/v1beta/models", server.url), "g-test".into());
 
@@ -321,6 +323,7 @@ mod tests {
                 stop: StopReason::EndTurn,
                 usage: Usage {
                     input_tokens: 1800,
+                    cached_input_tokens: 1500,
                     output_tokens: 52,
                     web_searches: 0,
                 }
@@ -416,6 +419,7 @@ mod tests {
             result.unwrap().usage,
             Usage {
                 input_tokens: 130,
+                cached_input_tokens: 0,
                 output_tokens: 9,
                 web_searches: 1,
             }

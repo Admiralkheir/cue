@@ -352,6 +352,7 @@ mod tests {
             completion.usage,
             Usage {
                 input_tokens: 42,
+                cached_input_tokens: 0,
                 output_tokens: 7,
                 web_searches: 0
             }

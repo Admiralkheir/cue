@@ -678,6 +678,10 @@ impl Overlay {
                         1 => tr(" · 1 web search", " · 1 web araması").to_owned(),
                         count => format!(" · {count} {}", tr("web searches", "web araması")),
                     };
+                    let cached = match usage.cached_input_tokens {
+                        0 => String::new(),
+                        count => format!(" ({count} {})", tr("cached", "önbellekten")),
+                    };
                     let timing = pending.first_text.map_or_else(String::new, |first| {
                         format!(
                             " · {} {} · {} {}",
@@ -688,7 +692,7 @@ impl Overlay {
                         )
                     });
                     Some(Note::Usage(format!(
-                        "{label} · {} {} / {} {}{searches}{timing}",
+                        "{label} · {} {}{cached} / {} {}{searches}{timing}",
                         usage.input_tokens,
                         tr("input tokens", "girdi tokenı"),
                         usage.output_tokens,
@@ -2200,6 +2204,7 @@ fn request_answer(
             provider,
             model,
             input_tokens = completion.usage.input_tokens,
+            cached_input_tokens = completion.usage.cached_input_tokens,
             output_tokens = completion.usage.output_tokens,
             web_searches = completion.usage.web_searches,
             elapsed_ms,

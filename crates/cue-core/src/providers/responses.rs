@@ -16,6 +16,9 @@ pub struct Responses {
     agent: ureq::Agent,
     /// Header that carries the conversation id, for gateways that route on it.
     session_header: Option<&'static str>,
+    /// Send the conversation id as `prompt_cache_key`, which OpenAI routes on so that
+    /// rounds of one conversation land where its prefix is already cached.
+    prompt_cache_key: bool,
 }
 
 impl Responses {
@@ -25,7 +28,13 @@ impl Responses {
             api_key,
             agent: http::agent(),
             session_header: None,
+            prompt_cache_key: false,
         }
+    }
+
+    pub fn with_prompt_cache_key(mut self) -> Self {
+        self.prompt_cache_key = true;
+        self
     }
 
     pub fn with_session_header(mut self, name: &'static str) -> Self {
@@ -51,15 +60,24 @@ impl Responses {
                 "parameters": answer::tool_parameters(),
             }])),
         };
+        // The system prompt goes first in `input` rather than in `instructions`: newer
+        // models put `instructions` after the input, so it would never be cached.
+        let developer = json!({
+            "role": "developer",
+            "content": answer::system_prompt(&conversation.system, tools.is_some()),
+        });
+        let input: Vec<&Value> = std::iter::once(&developer).chain(input).collect();
         let mut body = json!({
             "model": model,
-            "instructions": answer::system_prompt(&conversation.system, tools.is_some()),
             "input": input,
             "max_output_tokens": max_tokens(options.effort),
             "stream": true,
             // Screenshots of someone's screen have no reason to be kept server-side.
             "store": false,
         });
+        if self.prompt_cache_key {
+            body["prompt_cache_key"] = json!(conversation.id);
+        }
         if reasons && let Some(level) = options.effort.level() {
             body["reasoning"] = json!({ "effort": level });
         }
@@ -234,6 +252,9 @@ fn usage(response: &Value) -> Usage {
     });
     Usage {
         input_tokens: response["usage"]["input_tokens"].as_u64().unwrap_or(0),
+        cached_input_tokens: response["usage"]["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0),
         output_tokens: response["usage"]["output_tokens"].as_u64().unwrap_or(0),
         web_searches: searches as u32,
     }
@@ -309,7 +330,7 @@ mod tests {
             r#"{"type":"response.created","response":{"status":"in_progress"}}"#,
             r#"{"type":"response.output_text.delta","delta":"Stay "}"#,
             r#"{"type":"response.output_text.delta","delta":"mobile."}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2100,"output_tokens":30}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2100,"input_tokens_details":{"cached_tokens":1920},"output_tokens":30}}}"#,
         ])]);
         let client = Responses::new(format!("{}/v1/responses", server.url), "sk-test".into())
             .with_session_header("x-opencode-session");
@@ -322,6 +343,7 @@ mod tests {
                 stop: StopReason::EndTurn,
                 usage: Usage {
                     input_tokens: 2100,
+                    cached_input_tokens: 1920,
                     output_tokens: 30,
                     web_searches: 0,
                 }
@@ -332,11 +354,21 @@ mod tests {
         assert_eq!(request.header("authorization"), Some("Bearer sk-test"));
         assert_eq!(request.header("x-opencode-session"), Some("conversation-1"));
         let body = body(request);
-        assert_eq!(body["instructions"], "be brief");
+        assert!(body.get("instructions").is_none());
+        assert!(
+            body.get("prompt_cache_key").is_none(),
+            "gateways route on the header"
+        );
         assert_eq!(body["store"], false);
         assert_eq!(body["reasoning"]["effort"], "low");
         assert!(body.get("tools").is_none());
         let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input[0],
+            json!({ "role": "developer", "content": "be brief" }),
+            "the system prompt leads the input, where it can be cached"
+        );
+        let input = &input[1..];
         assert_eq!(
             input[0]["content"][0],
             json!({ "type": "input_image", "image_url": "data:image/jpeg;base64,/9g=" })
@@ -354,6 +386,19 @@ mod tests {
             1,
             "image only on the first turn"
         );
+    }
+
+    #[test]
+    fn sends_the_conversation_as_the_prompt_cache_key() {
+        let server = MockServer::start(vec![sse(&[
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        ])]);
+        let client = Responses::new(format!("{}/v1/responses", server.url), "sk-test".into())
+            .with_prompt_cache_key();
+
+        ask(&client, "gpt-6-luna", Options::default()).0.unwrap();
+        let body = body(&server.requests()[0]);
+        assert_eq!(body["prompt_cache_key"], "conversation-1");
     }
 
     #[test]
@@ -435,6 +480,7 @@ mod tests {
             result.unwrap().usage,
             Usage {
                 input_tokens: 300,
+                cached_input_tokens: 0,
                 output_tokens: 30,
                 web_searches: 1,
             }
@@ -446,12 +492,13 @@ mod tests {
         assert_eq!(first["tools"][0]["name"], "web_search");
         assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
         let input = body(&requests[1])["input"].as_array().unwrap().clone();
-        assert_eq!(input.len(), 6);
-        assert_eq!(input[3]["type"], "reasoning");
-        assert_eq!(input[3]["encrypted_content"], "enc");
-        assert_eq!(input[4]["call_id"], "call_1");
+        assert_eq!(input.len(), 7);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[4]["type"], "reasoning");
+        assert_eq!(input[4]["encrypted_content"], "enc");
+        assert_eq!(input[5]["call_id"], "call_1");
         assert_eq!(
-            input[5],
+            input[6],
             json!({ "type": "function_call_output", "call_id": "call_1", "output": "1. Pinmaster's forge" })
         );
     }

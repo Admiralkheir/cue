@@ -97,6 +97,7 @@ mod tests {
         let mut session = SessionUsage::default();
         let answer = Usage {
             input_tokens: 90,
+            cached_input_tokens: 0,
             output_tokens: 20,
             web_searches: 2,
         };

@@ -179,6 +179,9 @@ fn read_stream(
         }
         if let Some(prompt) = chunk["usage"]["prompt_tokens"].as_u64() {
             usage.input_tokens = prompt;
+            usage.cached_input_tokens = chunk["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
             usage.output_tokens = chunk["usage"]["completion_tokens"].as_u64().unwrap_or(0);
         }
         let Some(choice) = chunk["choices"].get(0) else {
@@ -281,7 +284,7 @@ mod tests {
             r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"hmm"}}]}"#,
             r#"{"choices":[{"delta":{"content":"Yes, "}}]}"#,
             r#"{"choices":[{"delta":{"content":"use the key."},"finish_reason":"stop"}]}"#,
-            r#"{"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":9}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1200,"prompt_tokens_details":{"cached_tokens":1024},"completion_tokens":9}}"#,
             "[DONE]",
         ])]);
         let client = ChatCompletions::new(
@@ -310,6 +313,7 @@ mod tests {
                 stop: StopReason::EndTurn,
                 usage: Usage {
                     input_tokens: 1200,
+                    cached_input_tokens: 1024,
                     output_tokens: 9,
                     web_searches: 0,
                 }
@@ -415,6 +419,7 @@ mod tests {
             completion.usage,
             Usage {
                 input_tokens: 250,
+                cached_input_tokens: 0,
                 output_tokens: 17,
                 web_searches: 1,
             }
