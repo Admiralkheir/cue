@@ -1,6 +1,6 @@
 //! Explicit actions on a completed answer. Neither action contacts the model.
 use super::{Note, Overlay, Status, plain_text, read_aloud, tr};
-use cue_core::{Conversation, history::HistoryError};
+use cue_core::{Conversation, config::AnswerLanguage, history::HistoryError};
 use rune::{El, Tx, WakeKey, row};
 use rune_kit::{Button, ButtonVariant, Kit};
 use std::time::Duration;
@@ -82,7 +82,11 @@ fn toggle_playback(overlay: &mut Overlay, tx: &mut Tx) {
         ));
         return;
     }
-    match read_aloud::Playback::start(speech) {
+    let turkish = match overlay.hub.state().config.answers.language {
+        AnswerLanguage::Auto => read_aloud::looks_turkish(&speech),
+        language => language == AnswerLanguage::Turkish,
+    };
+    match read_aloud::Playback::start(speech, turkish) {
         Ok(player) => {
             overlay.playback = Some(player);
             tx.wake_after_key(PLAYBACK_WAKE, Duration::from_millis(150));

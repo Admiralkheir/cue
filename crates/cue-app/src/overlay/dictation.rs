@@ -7,6 +7,44 @@ pub(super) const fn is_supported() -> bool {
     cfg!(target_os = "windows")
 }
 
+/// The Windows language id a recognizer understands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SpokenLanguage(u16);
+
+impl SpokenLanguage {
+    pub(super) const ENGLISH: Self = Self(0x409);
+
+    /// SAPI lists ids in hexadecimal, the main one first, like `409;9`.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn parse(attribute: &str) -> Option<Self> {
+        let id = attribute.split(';').next()?.trim();
+        u16::from_str_radix(id, 16).ok().map(Self)
+    }
+
+    /// The languages Microsoft makes desktop recognizers for, and Turkish.
+    pub(super) fn name(self, turkish: bool) -> Option<&'static str> {
+        let (english_name, turkish_name) = match self.0 & 0x3ff {
+            0x04 => ("Chinese", "Çince"),
+            0x07 => ("German", "Almanca"),
+            0x09 => ("English", "İngilizce"),
+            0x0a => ("Spanish", "İspanyolca"),
+            0x0c => ("French", "Fransızca"),
+            0x11 => ("Japanese", "Japonca"),
+            0x1f => ("Turkish", "Türkçe"),
+            _ => return None,
+        };
+        Some(if turkish { turkish_name } else { english_name })
+    }
+}
+
+/// The language the installed recognizer understands. Slow; keep it off the UI thread.
+pub(super) fn spoken_language() -> Option<SpokenLanguage> {
+    #[cfg(target_os = "windows")]
+    return windows_speech::spoken_language();
+    #[cfg(not(target_os = "windows"))]
+    None
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Error(&'static str, &'static str);
 
@@ -57,7 +95,7 @@ mod windows_speech {
     };
     use windows::core::{HRESULT, IUnknown, Interface, PCWSTR, PWSTR, w};
 
-    use super::Error;
+    use super::{Error, SpokenLanguage};
 
     const RECOGNITION_FAILED: Error = Error(
         "Windows couldn't process the speech. Try again or type your question.",
@@ -145,6 +183,24 @@ mod windows_speech {
         fn drop(&mut self) {
             // SAFETY: The worker initialized COM on this thread and has released its objects.
             unsafe { CoUninitialize() };
+        }
+    }
+
+    pub(super) fn spoken_language() -> Option<SpokenLanguage> {
+        // SAFETY: The COM objects are created, used and released on this thread, before the
+        // apartment is. The returned string is owned by `com_string`.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+            let _apartment = ComApartment;
+            let recognizer: ISpRecognizer =
+                CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_INPROC_SERVER).ok()?;
+            let attributes = recognizer
+                .GetRecognizer()
+                .ok()?
+                .OpenKey(w!("Attributes"))
+                .ok()?;
+            let language = attributes.GetStringValue(w!("Language")).ok()?;
+            SpokenLanguage::parse(&com_string(language).ok()?)
         }
     }
 

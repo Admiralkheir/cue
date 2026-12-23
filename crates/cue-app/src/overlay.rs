@@ -205,6 +205,8 @@ pub struct Overlay {
     next_request: u64,
     input: TextEdit,
     voice: voice::Voice,
+    /// What the Windows recognizer understands, once the voice panel has asked.
+    spoken_language: Option<dictation::SpokenLanguage>,
     playback: Option<read_aloud::Playback>,
     saving_chat: Option<u64>,
     /// Where the overlay is on screen, once it has been laid out.
@@ -257,6 +259,7 @@ impl Overlay {
             next_request: 0,
             input: TextEdit::new(""),
             voice: voice::Voice::Closed,
+            spoken_language: None,
             playback: None,
             saving_chat: None,
             origin: None,
@@ -2527,6 +2530,7 @@ pub mod preview {
                 ("voice", |overlay: &mut Overlay| {
                     fresh(overlay);
                     overlay.voice = super::voice::Voice::Ready;
+                    overlay.spoken_language = Some(super::dictation::SpokenLanguage::ENGLISH);
                 }),
                 ("refreshed", |overlay: &mut Overlay| {
                     configure_models(overlay);

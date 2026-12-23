@@ -7,6 +7,17 @@ pub(super) use windows_speech::Playback;
 
 pub(super) const SUPPORTED: bool = cfg!(target_os = "windows");
 
+/// Tells a Turkish answer from an English one by the letters only Turkish has. A lone name in
+/// an English answer isn't enough.
+pub(super) fn looks_turkish(text: &str) -> bool {
+    let (mut words, mut turkish) = (0, 0);
+    for word in text.split_whitespace() {
+        words += 1;
+        turkish += usize::from(word.contains(['ğ', 'Ğ', 'ş', 'Ş', 'ı', 'İ']));
+    }
+    turkish > 0 && turkish * 8 >= words
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReadAloudError(&'static str, &'static str);
 
@@ -24,7 +35,7 @@ pub(super) struct Playback;
 
 #[cfg(not(target_os = "windows"))]
 impl Playback {
-    pub(super) fn start(_text: String) -> Result<Self, ReadAloudError> {
+    pub(super) fn start(_text: String, _turkish: bool) -> Result<Self, ReadAloudError> {
         Err(ReadAloudError(
             "Read aloud is available on Windows.",
             "Sesli okuma Windows'ta kullanılabilir.",
@@ -46,7 +57,8 @@ mod windows_speech {
 
     use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Media::Speech::{
-        ISpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SPVOICESTATUS, SpVoice,
+        ISpObjectToken, ISpObjectTokenCategory, ISpVoice, SPCAT_VOICES, SPF_ASYNC, SPF_IS_NOT_XML,
+        SPF_PURGEBEFORESPEAK, SPVOICESTATUS, SpObjectTokenCategory, SpVoice,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -65,6 +77,14 @@ mod windows_speech {
         "Cue needs a Microsoft desktop voice. Check the default voice in Windows speech settings.",
         "Cue için bir Microsoft masaüstü sesi gerekiyor. Windows konuşma ayarlarında varsayılan sesi kontrol et.",
     );
+    const NO_TURKISH_VOICE: ReadAloudError = ReadAloudError(
+        "Windows has no Turkish voice to read this answer with. Add one in Windows Settings → Time & language → Speech.",
+        "Windows'ta bu yanıtı okuyacak Türkçe ses yok. Windows Ayarları → Zaman ve dil → Konuşma bölümünden ekleyebilirsiniz.",
+    );
+    /// Where Windows Settings installs voices. SAPI only looks here when asked to.
+    const SETTINGS_VOICES: PCWSTR =
+        w!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices");
+    const TURKISH_VOICE: PCWSTR = w!("Vendor=Microsoft;Language=41F");
     const ALREADY_PLAYING: ReadAloudError = ReadAloudError(
         "The previous playback is still stopping. Try again in a moment.",
         "Önceki sesli okuma hâlâ durduruluyor. Birazdan yeniden dene.",
@@ -80,7 +100,8 @@ mod windows_speech {
     }
 
     impl Playback {
-        pub(in super::super) fn start(text: String) -> Result<Self, ReadAloudError> {
+        /// `turkish` answers need a Turkish voice; others use the default one.
+        pub(in super::super) fn start(text: String, turkish: bool) -> Result<Self, ReadAloudError> {
             if ACTIVE.swap(true, Ordering::AcqRel) {
                 return Err(ALREADY_PLAYING);
             }
@@ -91,7 +112,7 @@ mod windows_speech {
             thread::Builder::new()
                 .name("cue-read-aloud".into())
                 .spawn(move || {
-                    let result = speak_answer(&text, &worker_cancelled);
+                    let result = speak_answer(&text, turkish, &worker_cancelled);
                     drop(active);
                     let _ = send.send(result);
                 })
@@ -131,7 +152,28 @@ mod windows_speech {
         }
     }
 
-    fn speak_answer(text: &str, cancelled: &AtomicBool) -> Result<(), ReadAloudError> {
+    /// The first installed voice with these attributes in one of SAPI's voice lists.
+    ///
+    /// # Safety
+    /// COM must be initialized on this thread, and outlive the token.
+    unsafe fn find_voice(list: PCWSTR, attributes: PCWSTR) -> Option<ISpObjectToken> {
+        // SAFETY: Both strings are static. `Next` writes at most the one token it's given.
+        unsafe {
+            let category: ISpObjectTokenCategory =
+                CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_INPROC_SERVER).ok()?;
+            category.SetId(list, false).ok()?;
+            let voices = category.EnumTokens(attributes, PCWSTR::null()).ok()?;
+            let mut voice = None;
+            voices.Next(1, &mut voice, None).ok()?;
+            voice
+        }
+    }
+
+    fn speak_answer(
+        text: &str,
+        turkish: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<(), ReadAloudError> {
         if cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -151,7 +193,14 @@ mod windows_speech {
             let _apartment = ComApartment;
             let voice: ISpVoice =
                 CoCreateInstance(&SpVoice, None, CLSCTX_INPROC_SERVER).map_err(|_| NO_VOICE)?;
-            let token = voice.GetVoice().map_err(|_| NO_VOICE)?;
+            let token = if turkish {
+                [SPCAT_VOICES, SETTINGS_VOICES]
+                    .into_iter()
+                    .find_map(|list| find_voice(list, TURKISH_VOICE))
+                    .ok_or(NO_TURKISH_VOICE)?
+            } else {
+                voice.GetVoice().map_err(|_| NO_VOICE)?
+            };
             let attributes = token.OpenKey(w!("Attributes")).map_err(|_| NO_VOICE)?;
             let vendor = attributes
                 .GetStringValue(w!("Vendor"))
@@ -218,6 +267,29 @@ mod windows_speech {
     }
 }
 
+#[cfg(test)]
+mod language_tests {
+    use super::looks_turkish;
+
+    #[test]
+    fn tells_turkish_answers_from_english_ones() {
+        for text in [
+            "340 altının var.",
+            "Şimdi iksir iç, sonra gümüş kapıya dön.",
+        ] {
+            assert!(looks_turkish(text), "{text}");
+        }
+        for text in [
+            "",
+            "Drink a potion, then go back to the silver door.",
+            "Talk to Işık at the north gate, then follow the river to the old mill.",
+            "Trink zuerst den Trank für mehr Leben.",
+        ] {
+            assert!(!looks_turkish(text), "{text}");
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
@@ -226,7 +298,7 @@ mod tests {
     #[test]
     #[ignore = "requires an installed Microsoft desktop voice"]
     fn windows_can_synthesize_an_answer_into_memory() {
-        let player = Playback::start("Test. <break/> Start.\0 End.".into()).unwrap();
+        let player = Playback::start("Test. <break/> Start.\0 End.".into(), false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             if let Some(result) = player.poll() {

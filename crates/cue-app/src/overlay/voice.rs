@@ -47,9 +47,18 @@ fn open(overlay: &mut Overlay) {
     {
         overlay.playback = None;
         overlay.voice = Voice::Ready;
-        if overlay.hub.is_connected() && !overlay.has_keyboard {
+        if !overlay.hub.is_connected() {
+            return;
+        }
+        if !overlay.has_keyboard {
             overlay.hub.overlay().request_keys();
         }
+        // Checked every time: the player may have come back from adding a language.
+        let handle = overlay.hub.overlay().clone();
+        super::in_background("cue-speech-language", move || {
+            let language = dictation::spoken_language();
+            handle.update(move |overlay, _| overlay.spoken_language = language);
+        });
     }
 }
 
@@ -106,8 +115,24 @@ pub(super) fn poll(overlay: &mut Overlay, tx: &mut Tx) -> bool {
 
 pub(super) fn view(overlay: &Overlay, theme: &OverlayTheme, k: &Kit) -> El {
     let listening = matches!(overlay.voice, Voice::Listening(_));
+    let turkish = overlay.hub.state().config.language == cue_core::Language::Turkish;
+    let instructions = match overlay
+        .spoken_language
+        .and_then(|language| language.name(turkish))
+    {
+        Some(language) if turkish => format!(
+            "Bu PC'deki Windows tanıyıcısının dili: {language}. Başka bir dilde konuşursanız metin yanlış çıkar. Cue en fazla 20 saniye dinler ve metni taslağınıza ekler. Göndermeden önce düzenleyebilirsiniz."
+        ),
+        Some(language) => format!(
+            "The Windows recognizer on this PC understands {language}. Speech in another language comes out wrong. Cue listens for up to 20 seconds and adds the text to your draft. Review it before sending."
+        ),
+        None => tr(
+            "Speak in the language of your installed Windows desktop recognizer. Cue listens for up to 20 seconds and adds the text to your draft. Review it before sending.",
+            "Windows masaüstü konuşma tanıyıcınızın dilinde konuşun. Cue en fazla 20 saniye dinler ve metni taslağınıza ekler. Göndermeden önce düzenleyebilirsiniz.",
+        )
+        .into(),
+    };
     let error = if let Voice::Failed(error) = overlay.voice {
-        let turkish = overlay.hub.state().config.language == cue_core::Language::Turkish;
         Some(label(error.message(turkish), BODY, theme.error()))
     } else {
         None
@@ -120,10 +145,7 @@ pub(super) fn view(overlay: &Overlay, theme: &OverlayTheme, k: &Kit) -> El {
         .children(listening.then(|| waiting(k, theme, "listening", tr(
             "Listening for one phrase…", "Dinleniyor. Tek bir soru söyleyin…"
         ))))
-        .child(label(tr(
-            "Speak in the language of your installed Windows desktop recognizer. Cue listens for up to 20 seconds and adds the text to your draft. Review it before sending.",
-            "Windows masaüstü konuşma tanıyıcınızın dilinde konuşun. Cue en fazla 20 saniye dinler ve metni taslağınıza ekler. Göndermeden önce düzenleyebilirsiniz.",
-        ), BODY, theme.text()))
+        .child(label(instructions, BODY, theme.text()))
         .children((!listening).then(|| label(tr(
             "For other languages, return to the question box and try Win + H. Windows voice typing uses Microsoft’s online service.",
             "Türkçe için soru kutusuna dönüp Win + H ile sesle yazmayı deneyebilirsiniz. Bu seçenek Microsoft’un çevrimiçi hizmetini kullanır.",
