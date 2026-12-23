@@ -7,17 +7,6 @@ pub(super) use windows_speech::Playback;
 
 pub(super) const SUPPORTED: bool = cfg!(target_os = "windows");
 
-/// Tells a Turkish answer from an English one by the letters only Turkish has. A lone name in
-/// an English answer isn't enough.
-pub(super) fn looks_turkish(text: &str) -> bool {
-    let (mut words, mut turkish) = (0, 0);
-    for word in text.split_whitespace() {
-        words += 1;
-        turkish += usize::from(word.contains(['ğ', 'Ğ', 'ş', 'Ş', 'ı', 'İ']));
-    }
-    turkish > 0 && turkish * 8 >= words
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReadAloudError(&'static str, &'static str);
 
@@ -263,29 +252,6 @@ mod windows_speech {
             } else {
                 Err(PLAYBACK_FAILED)
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod language_tests {
-    use super::looks_turkish;
-
-    #[test]
-    fn tells_turkish_answers_from_english_ones() {
-        for text in [
-            "340 altının var.",
-            "Şimdi iksir iç, sonra gümüş kapıya dön.",
-        ] {
-            assert!(looks_turkish(text), "{text}");
-        }
-        for text in [
-            "",
-            "Drink a potion, then go back to the silver door.",
-            "Talk to Işık at the north gate, then follow the river to the old mill.",
-            "Trink zuerst den Trank für mehr Leben.",
-        ] {
-            assert!(!looks_turkish(text), "{text}");
         }
     }
 }

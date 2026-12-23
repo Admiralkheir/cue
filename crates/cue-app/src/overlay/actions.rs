@@ -83,7 +83,7 @@ fn toggle_playback(overlay: &mut Overlay, tx: &mut Tx) {
         return;
     }
     let turkish = match overlay.hub.state().config.answers.language {
-        AnswerLanguage::Auto => read_aloud::looks_turkish(&speech),
+        AnswerLanguage::Auto => cue_core::conversation::looks_turkish(&speech),
         language => language == AnswerLanguage::Turkish,
     };
     match read_aloud::Playback::start(speech, turkish) {

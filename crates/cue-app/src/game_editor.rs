@@ -1,7 +1,9 @@
 //! Edits a game profile as a draft.
 
 use cue_core::games::{DotaPlayStyle, DotaProfile, DotaRole, dota_questions, is_dota_app};
-use cue_core::{Config, GameProfile, Language, ModelRef, OverlaySettings, TextSize, Tier};
+use cue_core::{
+    Config, GameProfile, HintLevel, Language, ModelRef, OverlaySettings, TextSize, Tier,
+};
 use rune::{AppSpec, Cx, El, ScrollSpec, TextEdit, Tx, WindowOptions, WindowSpec, col, el, row};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Divider, Kit, SegmentedControl, Select,
@@ -9,7 +11,7 @@ use rune_kit::{
 };
 
 use crate::app_state::{AppState, Hub};
-use crate::i18n::{text_size_label, tr};
+use crate::i18n::{hint_level_label, text_size_label, tr};
 use crate::model_picker;
 use crate::themes::{self, THEMES};
 use crate::ui::{self, Notice};
@@ -577,10 +579,37 @@ fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
             ),
         ],
     );
+    let levels = HintLevel::ALL.map(hint_level_label);
+    let levels = [tr("Default", "Varsayılan"), levels[0], levels[1], levels[2]];
+    let level = editor.draft.hint_level.map_or(Some(0), |current| {
+        let index = HintLevel::ALL.iter().position(|level| *level == current)?;
+        Some(index + 1)
+    });
+    let hint_level = ui::stacked(
+        k,
+        "hint-level",
+        tr("Help level", "Yardım düzeyi"),
+        Some(
+            tr(
+                "How much answers about this game give away. Default follows Settings.",
+                "Bu oyunla ilgili yanıtların çözümün ne kadarını vereceği. Varsayılan, Ayarlar'daki düzeyi kullanır.",
+            )
+            .into(),
+        ),
+        SegmentedControl::new(&levels, level)
+            .label(tr("Help level", "Yardım düzeyi"))
+            .fit()
+            .on_pick(|editor: &mut GameEditor, index, _| {
+                editor.draft.hint_level = index
+                    .checked_sub(1)
+                    .and_then(|index| HintLevel::ALL.get(index).copied());
+            })
+            .build(k),
+    );
     let notes = ui::card(
         k,
         "notes-card",
-        [ui::stacked(
+        [hint_level, ui::stacked(
             k,
             "notes",
             tr("Notes for Cue", "Cue için notlar"),
@@ -655,7 +684,7 @@ fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
         .child(ui::group(
             k,
             "notes-group",
-            tr("Your notes", "Notlarınız"),
+            tr("How Cue helps", "Cue nasıl yardımcı olsun"),
             notes,
         ))
         .child(ui::group(

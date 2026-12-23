@@ -11,8 +11,9 @@ use cue_core::providers;
 use cue_core::search::SearxNg;
 use cue_core::update::{self, Release};
 use cue_core::{
-    AnswerLanguage, Config, Effort, Hotkeys, Language, ModelInfo, OverlaySettings, ProviderAccount,
-    ProviderKind, TextSize, Tier, UpdateSettings, WebSearchMode, recommend, secrets,
+    AnswerLanguage, Config, Effort, HintLevel, Hotkeys, Language, ModelInfo, OverlaySettings,
+    ProviderAccount, ProviderKind, TextSize, Tier, UpdateSettings, WebSearchMode, recommend,
+    secrets,
 };
 use rune::{
     Anim, AppSpec, Color, Cursor, Cx, El, Icon, ScrollSpec, Shortcut, ShortcutError, TextEdit,
@@ -26,7 +27,9 @@ use rune_kit::{
 
 use crate::app_state::{AppState, Hub};
 use crate::hotkeys::{self, HotkeyService, Press};
-use crate::i18n::{account_label, provider_label, set_language, text_size_label, tr};
+use crate::i18n::{
+    account_label, hint_level_label, provider_label, set_language, text_size_label, tr,
+};
 use crate::themes::{self, OverlayTheme, THEMES};
 use crate::ui::{self, BODY, HEADING, Notice, SMALL};
 use crate::updates::{self, UpdateStatus};
@@ -655,6 +658,12 @@ impl Settings {
     fn set_answer_language(&mut self, language: AnswerLanguage) {
         self.hub.state().config.answers.language = language;
         self.save_now();
+    }
+
+    fn set_hint_level(&mut self, level: HintLevel) {
+        self.hub.state().config.answers.hint_level = level;
+        self.save_now();
+        self.hub.refresh();
     }
 
     fn toggle_compact(&mut self) {
@@ -1788,6 +1797,32 @@ fn models_page(
         })
         .build(k),
     );
+    let hint_level = ui::setting(
+        k,
+        "hint-level-row",
+        tr("Help level", "Yardım düzeyi"),
+        Some(
+            tr(
+                "How much answers give away. You can change it for a game or in the overlay.",
+                "Yanıtların çözümün ne kadarını vereceği. Oyuna göre veya oyun panelinde değiştirebilirsiniz.",
+            )
+            .to_owned(),
+        ),
+        SegmentedControl::new(
+            &HintLevel::ALL.map(hint_level_label),
+            HintLevel::ALL
+                .iter()
+                .position(|level| *level == answers.hint_level),
+        )
+        .label(tr("Help level", "Yardım düzeyi"))
+        .fit()
+        .on_pick(|settings: &mut Settings, index, _| {
+            if let Some(level) = HintLevel::ALL.get(index) {
+                settings.set_hint_level(*level);
+            }
+        })
+        .build(k),
+    );
     let models = if setup.has_account {
         ui::card(
             k,
@@ -1933,7 +1968,7 @@ fn models_page(
             k,
             "answers-group",
             tr("Answers", "Yanıtlar"),
-            ui::card(k, "answers", [answer_language]),
+            ui::card(k, "answers", [hint_level, answer_language]),
         ),
         col()
             .key("effort-group")

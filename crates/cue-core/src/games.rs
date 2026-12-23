@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Language, OverlaySettings};
+use crate::config::{HintLevel, Language, OverlaySettings};
 use crate::provider::ModelRef;
 use crate::recommend::Tier;
 
@@ -19,6 +19,9 @@ pub struct GameProfile {
     /// Passed to the model with every question about this game.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// Overrides how much answers about this game give away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint_level: Option<HintLevel>,
     /// Optional player preferences for Dota 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dota: Option<DotaProfile>,
@@ -53,6 +56,7 @@ impl GameProfile {
             app: app_name.to_owned(),
             title_contains: None,
             notes: String::new(),
+            hint_level: None,
             dota: None,
             fast_model: None,
             deep_model: None,
@@ -423,6 +427,7 @@ mod tests {
                 "Şimdi ne almalıyım?".into(),
                 "Which objective is next?".into(),
             ],
+            hint_level: Some(HintLevel::Hint),
             overlay: Some(OverlaySettings {
                 theme: "forest".into(),
                 opacity: 0.45,
