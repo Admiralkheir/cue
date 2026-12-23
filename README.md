@@ -151,9 +151,11 @@ takes more memory than Ollama's 4k default. A model with a smaller limit keeps i
 **Usage** shows counts reported by providers during the current app session,
 grouped by account and model. Reset clears the counters. Quitting discards them.
 Enter the model's input and output prices in USD per million tokens to see an
-estimate on answers and recalculate the session at the current rates. Saved
-rates live in local settings. Missing reports, interrupted requests, cache
-discounts, search charges and other fees can make the estimate differ from a bill.
+estimate on answers and recalculate the session at the current rates. Follow-ups
+reread most of the conversation from the provider's prompt cache at a lower price,
+so add the cached input price too, or Cue counts that input at the full rate. Saved
+rates live in local settings. Missing reports, interrupted requests, cache writes,
+search charges and other fees can make the estimate differ from a bill.
 
 ## Principles
 

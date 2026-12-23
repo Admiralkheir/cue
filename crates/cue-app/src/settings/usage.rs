@@ -24,6 +24,7 @@ pub(super) struct RateEditor {
     picker: SelectState,
     model: Option<ModelRef>,
     input: TextEdit,
+    cached: TextEdit,
     output: TextEdit,
 }
 
@@ -33,6 +34,7 @@ impl Default for RateEditor {
             picker: SelectState::new(),
             model: None,
             input: TextEdit::new(""),
+            cached: TextEdit::new(""),
             output: TextEdit::new(""),
         }
     }
@@ -42,6 +44,10 @@ impl RateEditor {
     fn select(&mut self, model: ModelRef, rate: Option<&ModelRate>) {
         self.input.replace_text(
             rate.map_or_else(String::new, |rate| rate.input_usd_per_million.to_string()),
+        );
+        self.cached.replace_text(
+            rate.and_then(|rate| rate.cached_input_usd_per_million)
+                .map_or_else(String::new, |rate| rate.to_string()),
         );
         self.output.replace_text(
             rate.map_or_else(String::new, |rate| rate.output_usd_per_million.to_string()),
@@ -63,6 +69,15 @@ fn parse_rate(text: &str) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
+/// `Some(None)` when the field was left blank, `None` when it isn't a rate.
+fn parse_optional_rate(text: &str) -> Option<Option<f64>> {
+    if text.trim().is_empty() {
+        Some(None)
+    } else {
+        parse_rate(text).map(Some)
+    }
+}
+
 fn change_rate(settings: &mut Settings, remove: bool) {
     let Some(model) = settings.usage_editor.model.clone() else {
         return;
@@ -70,14 +85,20 @@ fn change_rate(settings: &mut Settings, remove: bool) {
     let rate = if remove {
         None
     } else {
-        let (Some(input_usd_per_million), Some(output_usd_per_million)) = (
+        let (
+            Some(input_usd_per_million),
+            Some(cached_input_usd_per_million),
+            Some(output_usd_per_million),
+        ) = (
             parse_rate(&settings.usage_editor.input.text),
+            parse_optional_rate(&settings.usage_editor.cached.text),
             parse_rate(&settings.usage_editor.output.text),
-        ) else {
+        )
+        else {
             settings.tell(Notice::Error(
                 tr(
-                    "Enter a number of zero or higher for both token rates.",
-                    "Her iki token ücreti için de sıfır veya daha büyük bir sayı girin.",
+                    "Enter a number of zero or higher for each rate. Only the cached rate can stay blank.",
+                    "Her ücret için sıfır veya daha büyük bir sayı girin. Yalnızca önbellek ücreti boş kalabilir.",
                 )
                 .into(),
             ));
@@ -86,6 +107,7 @@ fn change_rate(settings: &mut Settings, remove: bool) {
         Some(ModelRate {
             model: model.clone(),
             input_usd_per_million,
+            cached_input_usd_per_million,
             output_usd_per_million,
         })
     };
@@ -142,10 +164,11 @@ fn metric(k: &Kit, label: &str, value: String, detail: Option<String>) -> El {
 }
 
 fn estimate(state: &AppState, account_id: &str, model: &str, counts: SessionTotals) -> Option<f64> {
-    state
-        .config
-        .model_rate(account_id, model)?
-        .estimate(counts.input_tokens, counts.output_tokens)
+    state.config.model_rate(account_id, model)?.estimate(
+        counts.input_tokens,
+        counts.cached_input_tokens,
+        counts.output_tokens,
+    )
 }
 
 fn requests(count: u64) -> String {
@@ -259,8 +282,12 @@ fn model_usage(k: &Kit, state: &AppState) -> El {
         let tokens = if counts.token_reports == 0 {
             tr("Token counts unavailable", "Token sayısı bildirilmedi").to_owned()
         } else {
+            let cached = match counts.cached_input_tokens {
+                0 => String::new(),
+                count => format!(" ({count} {})", tr("cached", "önbellekten")),
+            };
             format!(
-                "{} {} / {} {}",
+                "{} {}{cached} / {} {}",
                 counts.input_tokens,
                 tr("in", "girdi"),
                 counts.output_tokens,
@@ -354,8 +381,8 @@ fn rate_editor(k: &Kit, layer: &mut Vec<El>, settings: &Settings, state: &AppSta
         .map(|model| model_picker::id_of(&Some(model.clone())))
         .filter(|id| options.iter().any(|option| option.id() == id.as_str()));
     let currency_note = tr(
-        "Enter your input and output rates in USD per million tokens. Estimates use current rates and exclude separate web search, cache pricing and other fees.",
-        "Girdi ve çıktı ücretlerini milyon token başına USD olarak girin. Tahminler güncel ücretleri kullanır. Web araması, önbellek fiyatlandırması ve diğer ücretler tahmine dahil değildir.",
+        "Enter your rates in USD per million tokens. Leave the cached rate blank to price input read from the provider's cache like the rest. Estimates use current rates and exclude web search, cache write and other fees.",
+        "Ücretleri milyon token başına USD olarak girin. Önbellek ücretini boş bırakırsanız önbellekten okunan girdi normal girdi fiyatıyla hesaplanır. Tahminler güncel ücretleri kullanır. Web araması, önbelleğe yazma ve diğer ücretler dahil değildir.",
     );
     let mut rows = Vec::new();
     if options.is_empty() {
@@ -387,6 +414,7 @@ fn rate_editor(k: &Kit, layer: &mut Vec<El>, settings: &Settings, state: &AppSta
     if let Some(model) = editor.model.as_ref().filter(|_| current.is_some()) {
         let labels = [
             tr("Input rate", "Girdi ücreti"),
+            tr("Cached rate (optional)", "Önbellek (isteğe bağlı)"),
             tr("Output rate", "Çıktı ücreti"),
         ];
         let placeholder = tr("0.00", "0,00");
@@ -397,9 +425,16 @@ fn rate_editor(k: &Kit, layer: &mut Vec<El>, settings: &Settings, state: &AppSta
             .on_edit(|settings: &mut Settings| &mut settings.usage_editor.input)
             .on_submit(|settings: &mut Settings, _| change_rate(settings, false))
             .build(k);
-        let output = TextInput::new(&editor.output)
+        let cached = TextInput::new(&editor.cached)
             .width(None)
             .label(labels[1])
+            .placeholder(placeholder)
+            .on_edit(|settings: &mut Settings| &mut settings.usage_editor.cached)
+            .on_submit(|settings: &mut Settings, _| change_rate(settings, false))
+            .build(k);
+        let output = TextInput::new(&editor.output)
+            .width(None)
+            .label(labels[2])
             .placeholder(placeholder)
             .on_edit(|settings: &mut Settings| &mut settings.usage_editor.output)
             .on_submit(|settings: &mut Settings, _| change_rate(settings, false))
@@ -407,7 +442,7 @@ fn rate_editor(k: &Kit, layer: &mut Vec<El>, settings: &Settings, state: &AppSta
         let fields = row().key("rate-fields").w_full().gap(8.0).children(
             labels
                 .into_iter()
-                .zip([input, output])
+                .zip([input, cached, output])
                 .map(|(label, field)| {
                     col()
                         .key(label)
@@ -477,20 +512,21 @@ pub(super) fn scene(settings: &mut Settings) {
     let rate = ModelRate {
         model: model.clone(),
         input_usd_per_million: 1.0,
+        cached_input_usd_per_million: Some(0.1),
         output_usd_per_million: 2.0,
     };
     state.config.model_rates.push(rate.clone());
-    for (model, input, output, searches) in [
-        ("claude-haiku", 1634, 382, 0),
-        ("claude-haiku", 1036, 314, 0),
-        ("claude-sonnet", 2920, 745, 1),
+    for (model, input, cached, output, searches) in [
+        ("claude-haiku", 1634, 0, 382, 0),
+        ("claude-haiku", 2036, 1610, 314, 0),
+        ("claude-sonnet", 2920, 0, 745, 1),
     ] {
         state.record_usage(
             "preview-account",
             model,
             &Usage {
                 input_tokens: input,
-                cached_input_tokens: 0,
+                cached_input_tokens: cached,
                 output_tokens: output,
                 web_searches: searches,
             },
@@ -517,6 +553,13 @@ mod tests {
         change_rate(&mut settings, true);
         assert_eq!(hub.state().config.model_rates, original);
         assert_eq!(hub.state().usage.totals(), counts);
+    }
+
+    #[test]
+    fn a_blank_cached_rate_is_allowed_but_a_wrong_one_is_not() {
+        assert_eq!(parse_optional_rate("  "), Some(None));
+        assert_eq!(parse_optional_rate("0,1"), Some(Some(0.1)));
+        assert_eq!(parse_optional_rate("free"), None);
     }
 
     #[test]

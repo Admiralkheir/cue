@@ -452,6 +452,7 @@ mod tests {
                     model: "claude-haiku-5-5".into(),
                 },
                 input_usd_per_million: 0.5,
+                cached_input_usd_per_million: Some(0.05),
                 output_usd_per_million: 2.0,
             }],
             panel: PanelOptions {

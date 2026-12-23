@@ -124,9 +124,13 @@ impl AppState {
 
     pub fn record_usage(&mut self, account_id: &str, model: &str, usage: &Usage) -> Option<f64> {
         self.usage.record(account_id, model, usage);
-        self.config
-            .model_rate(account_id, model)
-            .and_then(|rate| rate.estimate(usage.input_tokens, usage.output_tokens))
+        self.config.model_rate(account_id, model).and_then(|rate| {
+            rate.estimate(
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens,
+            )
+        })
     }
 }
 

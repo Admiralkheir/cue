@@ -11,6 +11,10 @@ use crate::providers::Usage;
 pub struct ModelRate {
     pub model: ModelRef,
     pub input_usd_per_million: f64,
+    /// For input read from the provider's prompt cache. Without it, that input costs the same
+    /// as the rest, which overstates a follow-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_usd_per_million: Option<f64>,
     pub output_usd_per_million: f64,
 }
 
@@ -19,16 +23,36 @@ impl ModelRate {
         self.model.account_id == account_id && self.model.model == model
     }
 
-    pub fn estimate(&self, input_tokens: u64, output_tokens: u64) -> Option<f64> {
-        if ![self.input_usd_per_million, self.output_usd_per_million]
-            .into_iter()
-            .all(|rate| rate.is_finite() && rate >= 0.0)
+    /// `cached_input_tokens` is the part of `input_tokens` read from the prompt cache.
+    pub fn estimate(
+        &self,
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        output_tokens: u64,
+    ) -> Option<f64> {
+        let cached_rate = self
+            .cached_input_usd_per_million
+            .unwrap_or(self.input_usd_per_million);
+        if ![
+            self.input_usd_per_million,
+            cached_rate,
+            self.output_usd_per_million,
+        ]
+        .into_iter()
+        .all(|rate| rate.is_finite() && rate >= 0.0)
             || (input_tokens == 0 && output_tokens == 0)
         {
             return None;
         }
-        let cost = input_tokens as f64 / 1_000_000.0 * self.input_usd_per_million
-            + output_tokens as f64 / 1_000_000.0 * self.output_usd_per_million;
+        let cached = cached_input_tokens.min(input_tokens);
+        let cost = [
+            (input_tokens - cached, self.input_usd_per_million),
+            (cached, cached_rate),
+            (output_tokens, self.output_usd_per_million),
+        ]
+        .into_iter()
+        .map(|(tokens, rate)| tokens as f64 / 1_000_000.0 * rate)
+        .sum::<f64>();
         cost.is_finite().then_some(cost)
     }
 }
@@ -37,6 +61,8 @@ impl ModelRate {
 pub struct SessionTotals {
     pub requests: u64,
     pub input_tokens: u64,
+    /// The part of `input_tokens` read from a prompt cache.
+    pub cached_input_tokens: u64,
     pub output_tokens: u64,
     pub web_searches: u64,
     /// Reports without either token count can't be priced.
@@ -47,6 +73,9 @@ impl SessionTotals {
     fn add(&mut self, counts: Self) {
         self.requests = self.requests.saturating_add(counts.requests);
         self.input_tokens = self.input_tokens.saturating_add(counts.input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(counts.cached_input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(counts.output_tokens);
         self.web_searches = self.web_searches.saturating_add(counts.web_searches);
         self.token_reports = self.token_reports.saturating_add(counts.token_reports);
@@ -67,6 +96,7 @@ impl SessionUsage {
             .add(SessionTotals {
                 requests: 1,
                 input_tokens: usage.input_tokens,
+                cached_input_tokens: usage.cached_input_tokens,
                 output_tokens: usage.output_tokens,
                 web_searches: usage.web_searches.into(),
                 token_reports: u64::from(usage.input_tokens > 0 || usage.output_tokens > 0),
@@ -97,7 +127,7 @@ mod tests {
         let mut session = SessionUsage::default();
         let answer = Usage {
             input_tokens: 90,
-            cached_input_tokens: 0,
+            cached_input_tokens: 60,
             output_tokens: 20,
             web_searches: 2,
         };
@@ -114,6 +144,7 @@ mod tests {
             SessionTotals {
                 requests: 4,
                 input_tokens: 180,
+                cached_input_tokens: 120,
                 output_tokens: 40,
                 web_searches: 4,
                 token_reports: 2,
@@ -129,11 +160,41 @@ mod tests {
                 model: "model".into(),
             },
             input_usd_per_million: 2.0,
+            cached_input_usd_per_million: None,
             output_usd_per_million: 4.0,
         };
-        assert_eq!(rate.estimate(500_000, 250_000), Some(2.0));
-        assert_eq!(rate.estimate(0, 0), None);
+        assert_eq!(rate.estimate(500_000, 0, 250_000), Some(2.0));
+        assert_eq!(rate.estimate(0, 0, 0), None);
         rate.output_usd_per_million = f64::INFINITY;
-        assert_eq!(rate.estimate(500_000, 250_000), None);
+        assert_eq!(rate.estimate(500_000, 0, 250_000), None);
+    }
+
+    #[test]
+    fn prices_cached_input_at_its_own_rate_when_there_is_one() {
+        let mut rate = ModelRate {
+            model: ModelRef {
+                account_id: "account".into(),
+                model: "model".into(),
+            },
+            input_usd_per_million: 4.0,
+            cached_input_usd_per_million: None,
+            output_usd_per_million: 8.0,
+        };
+        assert_eq!(rate.estimate(1_000_000, 750_000, 0), Some(4.0));
+        rate.cached_input_usd_per_million = Some(0.5);
+        assert_eq!(rate.estimate(1_000_000, 750_000, 0), Some(1.375));
+        assert_eq!(rate.estimate(1_000_000, 2_000_000, 0), Some(0.5));
+        rate.cached_input_usd_per_million = Some(-1.0);
+        assert_eq!(rate.estimate(1_000_000, 750_000, 0), None);
+    }
+
+    #[test]
+    fn rates_saved_before_cached_prices_still_load() {
+        let rate: ModelRate = toml::from_str(
+            "input_usd_per_million = 1.0\noutput_usd_per_million = 2.0\n\
+             [model]\naccount_id = \"a\"\nmodel = \"m\"",
+        )
+        .unwrap();
+        assert_eq!(rate.cached_input_usd_per_million, None);
     }
 }
