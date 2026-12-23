@@ -50,6 +50,7 @@ pub(super) fn start(overlay: &mut Overlay) {
         .name("cue-refresh".into())
         .spawn(move || {
             let result = recapture_window(source, performance)
+                .inspect_err(|err| tracing::warn!(kind = err.kind(), "refresh failed"))
                 .ok()
                 .and_then(|capture| Replacement::prepare(capture, area));
             handle.update(move |overlay, tx| finish(overlay, id, result, tx));
@@ -71,10 +72,11 @@ pub(super) fn finish(overlay: &mut Overlay, id: u64, result: Option<Replacement>
     let Some(session) = overlay.session_mut(id).filter(|session| session.refreshing) else {
         return;
     };
+    // The source identifies the window. Its title can change at any time: emulators, for
+    // one, keep their frame rate in it.
     let Some(next) = result.filter(|next| {
         next.capture.source == session.capture.source
             && next.capture.app_name == session.capture.app_name
-            && next.capture.title == session.capture.title
     }) else {
         failed(session);
         return;
@@ -138,12 +140,27 @@ mod tests {
     }
 
     #[test]
+    fn a_new_title_on_the_same_window_still_refreshes() {
+        let mut overlay = overlay_with_capture();
+        let session = overlay.session_mut(1).unwrap();
+        session.refreshing = true;
+        let mut next = replacement(session);
+        next.capture.title = "Game | 59.9 FPS".into();
+        finish(&mut overlay, 1, Some(next), &mut Tx::default());
+        let session = overlay.session_mut(1).unwrap();
+        assert!(!session.refreshing);
+        assert!(matches!(session.note, Some(Note::Info(_))));
+        assert_eq!(session.capture.title, "Game | 59.9 FPS");
+        assert_eq!(session.conversation.image.as_ref().unwrap().width, 161);
+    }
+
+    #[test]
     fn late_or_changed_window_cannot_replace_the_image() {
         let mut overlay = overlay_with_capture();
         let session = overlay.session_mut(1).unwrap();
         session.refreshing = true;
         let mut next = replacement(session);
-        next.capture.title = "Another window".into();
+        next.capture.app_name = "Another app".into();
         finish(&mut overlay, 2, None, &mut Tx::default());
         assert!(overlay.session_mut(1).unwrap().refreshing);
         finish(&mut overlay, 1, Some(next), &mut Tx::default());
