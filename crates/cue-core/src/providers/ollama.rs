@@ -12,6 +12,14 @@ use crate::provider::ModelInfo;
 
 const LOCAL_ENDPOINT: &str = "http://127.0.0.1:11434";
 
+/// Ollama's own default is 4k on most graphics cards, which a screenshot and the answer
+/// budget fill by themselves. Past the limit it drops the oldest messages first, and the
+/// screenshot goes with them. Ollama lowers this to what the model supports. It's the same
+/// for both tiers because a different size makes Ollama load the model again.
+const CONTEXT_TOKENS: u32 = 16_384;
+/// Leaves at least half of the context for the screenshot and the conversation.
+const MAX_ANSWER_TOKENS: u32 = CONTEXT_TOKENS / 2;
+
 pub(super) struct Ollama {
     endpoint: String,
     agent: ureq::Agent,
@@ -150,7 +158,10 @@ impl Provider for Ollama {
         let body = json!({
             "model": model,
             "stream": true,
-            "options": { "num_predict": super::max_tokens(options.effort) },
+            "options": {
+                "num_ctx": CONTEXT_TOKENS,
+                "num_predict": super::max_tokens(options.effort).min(MAX_ANSWER_TOKENS),
+            },
             "messages": messages,
         });
         let request = self.agent.post(format!("{}/api/chat", self.endpoint));
@@ -366,6 +377,10 @@ mod tests {
         let body: Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(body["model"], "vision:latest");
         assert_eq!(body["stream"], true);
+        assert_eq!(
+            body["options"],
+            json!({ "num_ctx": 16_384, "num_predict": 8_192 })
+        );
         assert!(body.get("tools").is_none());
         assert_eq!(
             body["messages"],

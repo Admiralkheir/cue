@@ -143,6 +143,8 @@ local service at `http://127.0.0.1:11434` without an API key, lists models
 reporting vision support, and checks the selected model again before each request.
 Cue excludes cloud tags and models reported as remote. The Ollama client
 does not call web search. If you install a model later, refresh the provider.
+Cue asks Ollama for a 16k context so the screenshot stays in the conversation, which
+takes more memory than Ollama's 4k default. A model with a smaller limit keeps its own.
 
 ## Usage and estimates
 
