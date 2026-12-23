@@ -6,7 +6,7 @@ use cue_core::capture::{FrameArea, recapture_window};
 use cue_core::{Capture, EncodedFrame};
 use rune::{Pixels, Tx};
 
-use super::{Note, Overlay, QUESTION_KEY, Session, Status, Thumbnail, area, tr};
+use super::{Note, Overlay, Session, Status, Thumbnail, area, tr};
 
 pub(super) struct Replacement {
     capture: Capture,
@@ -99,7 +99,7 @@ pub(super) fn finish(overlay: &mut Overlay, id: u64, result: Option<Replacement>
         .into(),
     ));
     if !overlay.hidden && !overlay.left_on_screen {
-        tx.focus(QUESTION_KEY, true);
+        overlay.focus_question(tx);
     }
 }
 
@@ -137,6 +137,7 @@ mod tests {
         assert_eq!(session.conversation.image_turn, 2);
         assert_eq!(session.conversation.turns, history);
         assert_eq!(overlay.input.text, "Next question");
+        assert!(overlay.input.focused, "the player can type right away");
     }
 
     #[test]

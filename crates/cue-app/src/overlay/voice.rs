@@ -4,7 +4,7 @@ use std::time::Duration;
 use rune::{El, Icon, Tx, WakeKey, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit};
 
-use super::{BODY, Overlay, QUESTION_KEY, SMALL, Status, TITLE, dictation, label, tr, waiting};
+use super::{BODY, Overlay, SMALL, Status, TITLE, dictation, label, tr, waiting};
 use crate::themes::OverlayTheme;
 
 const VOICE_WAKE: WakeKey = WakeKey::new(1);
@@ -72,8 +72,7 @@ fn start(overlay: &mut Overlay, tx: &mut Tx) {
 
 fn close(overlay: &mut Overlay, tx: &mut Tx) {
     overlay.voice = Voice::Closed;
-    overlay.input.focused = true;
-    tx.focus(QUESTION_KEY, true);
+    overlay.focus_question(tx);
 }
 
 fn append(overlay: &mut Overlay, phrase: &str, tx: &mut Tx) {

@@ -5,7 +5,7 @@ use cue_core::{EncodedFrame, capture::FrameArea};
 use rune::{El, Pixels, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use super::{Overlay, QUESTION_KEY, SMALL, Session, Status, TITLE, Thumbnail, label, thumbnail_of};
+use super::{Overlay, SMALL, Session, Status, TITLE, Thumbnail, label, thumbnail_of};
 use crate::i18n::tr;
 use crate::themes::OverlayTheme;
 
@@ -135,8 +135,7 @@ fn done(overlay: &mut Overlay, tx: &mut Tx) {
         && session.area.mode == Mode::Preview
     {
         session.area.mode = Mode::Closed;
-        overlay.input.focused = true;
-        tx.focus(QUESTION_KEY, true);
+        overlay.focus_question(tx);
     }
 }
 

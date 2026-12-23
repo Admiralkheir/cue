@@ -55,7 +55,7 @@ pub(super) fn buttons(overlay: &Overlay, k: &Kit) -> Option<El> {
                 Button::new(label)
                     .variant(ButtonVariant::Outline)
                     .disabled(saved || saving || session.area.is_open())
-                    .on_press(save)
+                    .on_press_tx(save)
                     .build(k)
                     .key("save-chat"),
             ),
@@ -114,7 +114,7 @@ pub(super) fn poll(overlay: &mut Overlay, tx: &mut Tx) -> bool {
     true
 }
 
-fn save(overlay: &mut Overlay) {
+fn save(overlay: &mut Overlay, tx: &mut Tx) {
     let Status::Session(session) = &overlay.status else {
         return;
     };
@@ -141,6 +141,8 @@ fn save(overlay: &mut Overlay) {
         turns: session.conversation.turns.clone(),
     };
     overlay.saving_chat = Some(id);
+    // The button is disabled from here on, so it can't keep the keyboard.
+    overlay.focus_question(tx);
     let write = move || {
         history
             .lock()
@@ -192,7 +194,8 @@ mod tests {
         session.conversation.push(Role::User, "Question");
         session.conversation.push(Role::Assistant, "Answer");
         assert!(store.lock().unwrap().chats().is_empty());
-        save(&mut overlay);
+        save(&mut overlay, &mut Tx::default());
+        assert!(overlay.input.focused, "the player can type right away");
         let session = overlay.session_mut(1).unwrap();
         session.conversation.push(Role::User, "Next");
         session.conversation.push(Role::Assistant, "Second");
@@ -201,7 +204,7 @@ mod tests {
             assert_eq!(library.chats()[0].game, "Game");
             assert_eq!(library.chats()[0].exchanges.len(), 1);
         }
-        save(&mut overlay);
+        save(&mut overlay, &mut Tx::default());
         let library = store.lock().unwrap();
         assert_eq!(library.chats().len(), 1);
         assert_eq!(library.chats()[0].exchanges.len(), 2);

@@ -553,10 +553,16 @@ impl Overlay {
     /// Puts the suggestion in the editor, where it can be changed before sending.
     fn suggest(&mut self, question: &str, tx: &mut Tx) {
         self.input.replace_text_recorded(question);
-        self.input.focused = true;
         if !self.has_keyboard && self.hub.is_connected() {
             self.hub.overlay().request_keys();
         }
+        self.focus_question(tx);
+    }
+
+    /// Lets the player type right away. The key alone would focus the first button in the
+    /// question box, the microphone.
+    fn focus_question(&mut self, tx: &mut Tx) {
+        self.input.focused = true;
         tx.focus(QUESTION_KEY, true);
     }
 
