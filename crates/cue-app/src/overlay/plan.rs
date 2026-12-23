@@ -19,7 +19,66 @@ struct Line<'a> {
     body: &'a str,
 }
 
+/// Smaller models punctuate a label instead of making it bold.
+const LABEL_MARKS: [char; 2] = [':', ','];
+
 fn parse(markdown: &str) -> Option<Vec<Line<'_>>> {
+    parse_lines(markdown).or_else(|| parse_paragraph(markdown.trim()))
+}
+
+/// The same steps written as sentences of one paragraph. Every sentence stays in a step.
+fn parse_paragraph(text: &str) -> Option<Vec<Line<'_>>> {
+    if text.contains('\n') {
+        return None;
+    }
+    let [now, next, risk] = [["Now", "Next", "Risk"], ["Şimdi", "Sonra", "Risk"]]
+        .into_iter()
+        .find(|[now, ..]| after_label(text, now).is_some())?;
+    let (now_body, rest) = split_at_label(after_label(text, now)?, next)?;
+    let (next_body, risk_body) = match split_at_label(rest, risk) {
+        Some((body, rest)) => (body, Some(rest)),
+        None => (rest, None),
+    };
+    let lines: Vec<_> = [
+        (Step::Now, now, Some(now_body)),
+        (Step::Next, next, Some(next_body)),
+        (Step::Risk, risk, risk_body),
+    ]
+    .into_iter()
+    .filter_map(|(step, label, body)| body.map(|body| Line { step, label, body }))
+    .collect();
+    lines
+        .iter()
+        .all(|line| !line.body.is_empty())
+        .then_some(lines)
+}
+
+/// What follows `label` at the start of `text`, if it's bold or has a mark after it.
+/// "Now is a good time" is a sentence, not a step.
+fn after_label<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    let rest = match text.strip_prefix("**") {
+        Some(bold) => {
+            let rest = bold.strip_prefix(label)?;
+            let rest = rest.strip_prefix(LABEL_MARKS).unwrap_or(rest);
+            let rest = rest.strip_prefix("**")?;
+            rest.strip_prefix(LABEL_MARKS).unwrap_or(rest)
+        }
+        None => text.strip_prefix(label)?.strip_prefix(LABEL_MARKS)?,
+    };
+    Some(rest.trim())
+}
+
+/// Splits `text` at the first sentence that starts with `label`.
+fn split_at_label<'a>(text: &'a str, label: &str) -> Option<(&'a str, &'a str)> {
+    text.match_indices(['.', '!', '?', '…'])
+        .find_map(|(index, end)| {
+            let (before, after) = text.split_at(index + end.len());
+            after.starts_with(char::is_whitespace).then_some(())?;
+            Some((before.trim(), after_label(after.trim_start(), label)?))
+        })
+}
+
+fn parse_lines(markdown: &str) -> Option<Vec<Line<'_>>> {
     let mut lines: Vec<Line<'_>> = Vec::new();
     for raw in markdown.lines().map(str::trim).filter(|s| !s.is_empty()) {
         if lines.len() == 4 {
@@ -43,12 +102,12 @@ fn parse(markdown: &str) -> Option<Vec<Line<'_>>> {
         } else {
             let raw = raw.strip_prefix("- ").unwrap_or(raw);
             let (head, body) = raw.split_once(char::is_whitespace)?;
-            let without_colon = head.strip_suffix(':').unwrap_or(head);
-            let label = if let Some(bold) = without_colon.strip_prefix("**") {
+            let unmarked = head.strip_suffix(LABEL_MARKS).unwrap_or(head);
+            let label = if let Some(bold) = unmarked.strip_prefix("**") {
                 let inner = bold.strip_suffix("**")?;
-                inner.strip_suffix(':').unwrap_or(inner)
+                inner.strip_suffix(LABEL_MARKS).unwrap_or(inner)
             } else {
-                head.strip_suffix(':')?
+                head.strip_suffix(LABEL_MARKS)?
             };
             let step = match (previous, label) {
                 (None, "Now" | "Şimdi") => Step::Now,
@@ -148,8 +207,38 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_plans_from_models_that_skip_the_bold_labels() {
+        let lines = parse("Şimdi, iksir iç.  \nSonra, kapıya dön.  \nRisk: Golem güçlü.").unwrap();
+        assert_eq!(lines[1].body, "kapıya dön.");
+        assert_eq!(lines[2].step, Step::Risk);
+
+        let lines = parse(
+            "Şimdi, iksir iç. Çünkü HP 18, savaşmak için çok düşük. Sonra, gümüş anahtarı bul. \
+             Risk: Golem canını düşürür.",
+        )
+        .unwrap();
+        assert_eq!(
+            lines[0].body,
+            "iksir iç. Çünkü HP 18, savaşmak için çok düşük."
+        );
+        assert_eq!(lines[1].body, "gümüş anahtarı bul.");
+        assert_eq!(lines[2].body, "Golem canını düşürür.");
+        assert_eq!(
+            parse("**Now** Wait 2.5 seconds. **Next:** Go!")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn keeps_free_text_partial_plans_and_citations_as_markdown() {
         for text in [
+            "Now is a good time. Next time too.",
+            "Now, wait here.",
+            "Şimdi, iksir iç. sonra kapıya dön.",
+            "Now, wait. Next,",
+            "Now, wait. Next, go.\n\nThat's only a guess.",
             "Now is a good time.\nNext time too.",
             "**Now** Wait.",
             "**Now** Go.\n**Next** Hide.\n[Source](https://example.org)",

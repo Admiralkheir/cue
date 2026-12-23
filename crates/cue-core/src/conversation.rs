@@ -108,10 +108,14 @@ fn system_prompt(app_name: &str, title: &str, game: Option<&GameProfile>) -> Str
          and what you'd need."
     );
     prompt.push_str(
-        "\n\nFor tactical decisions in English or Turkish, give a short action plan. \
-         Write one line per step, starting with **Now**, **Next**, and optionally **Risk** \
-         (in Turkish use **Şimdi**, **Sonra**, **Risk**). Put the advice after each bold \
-         label on the same line. Keep each line brief and actionable. For direct factual \
+        "\n\nFor tactical decisions in English or Turkish, answer with a short action plan \
+         and nothing before or after it. Each step is one line that starts with its label in \
+         bold. In English:\n\
+         **Now** ...\n**Next** ...\n**Risk** ...\n\
+         In Turkish:\n\
+         **Şimdi** ...\n**Sonra** ...\n**Risk** ...\n\
+         Keep the asterisks and the line breaks. Replace the dots with one brief, actionable \
+         sentence, and leave out the Risk line if there is no real risk. For direct factual \
          questions or other languages use a natural answer.",
     );
     if is_dota_app(app_name) {
