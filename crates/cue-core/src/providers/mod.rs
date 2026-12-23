@@ -3,11 +3,13 @@
 mod answer;
 mod anthropic;
 mod chat_completions;
+mod evren;
 mod gemini;
 mod google;
 pub(crate) mod http;
 #[cfg(test)]
 pub(crate) mod mock;
+mod ollama;
 mod openai;
 mod opencode;
 mod responses;
@@ -26,6 +28,7 @@ pub use responses::Responses;
 
 use crate::conversation::Conversation;
 use crate::provider::{Effort, ModelInfo, ProviderAccount, ProviderKind};
+use ollama::Ollama;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
@@ -33,6 +36,8 @@ pub enum ProviderError {
     MissingKey,
     #[error("{0} isn't supported yet")]
     Unsupported(&'static str),
+    #[error("{0}")]
+    Configuration(String),
     #[error("the provider returned HTTP {status}: {message}")]
     Http { status: u16, message: String },
     #[error("the provider reported an error: {0}")]
@@ -128,10 +133,9 @@ pub trait Provider: Send + Sync {
     ) -> Result<Completion, ProviderError>;
 }
 
-/// Whether Cue has a client for this provider yet.
-pub fn is_supported(kind: ProviderKind) -> bool {
-    // Ollama is the one provider still to come.
-    !matches!(kind, ProviderKind::Ollama)
+/// Whether Cue has a client for this provider.
+pub fn is_supported(_kind: ProviderKind) -> bool {
+    true
 }
 
 /// Builds the client for an account. `api_key` comes from the keychain.
@@ -149,10 +153,11 @@ pub fn connect(
     match account.kind {
         ProviderKind::Anthropic => Ok(Box::new(Anthropic::new(api_key, base_url))),
         ProviderKind::OpenAi => Ok(Box::new(OpenAi::new(api_key, base_url))),
+        ProviderKind::Evren => Ok(Box::new(evren::Evren::new(api_key, base_url)?)),
         ProviderKind::Gemini => Ok(Box::new(GoogleAi::new(api_key, base_url))),
         ProviderKind::OpenCodeZen => Ok(Box::new(OpenCode::new(Plan::Zen, api_key, base_url))),
         ProviderKind::OpenCodeGo => Ok(Box::new(OpenCode::new(Plan::Go, api_key, base_url))),
-        kind => Err(ProviderError::Unsupported(kind.display_name())),
+        ProviderKind::Ollama => Ok(Box::new(Ollama::new(base_url)?)),
     }
 }
 

@@ -60,6 +60,16 @@ thiserror = "2"
 toml = "1.1"
 tempfile = "3"
 
+# Keep full-resolution capture and preview generation responsive in local builds.
+[profile.dev.package.cue-core]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
 # Rune builds against its own patched copies of these crates, and Cargo doesn't apply a
 # dependency's patches to the workspace that uses it, so they are repeated here. The list
 # mirrors `[patch.crates-io]` in Rune's root Cargo.toml at the pinned commit.

@@ -9,6 +9,7 @@ use crate::games::{GameProfile, find_profile};
 use crate::provider::{Effort, ModelRef, ProviderAccount};
 use crate::recommend::Tier;
 use crate::search::DEFAULT_SEARXNG_URL;
+use crate::usage::ModelRate;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -97,6 +98,8 @@ impl TextSize {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlaySettings {
+    /// Collapse the answer when keyboard focus goes back to the game.
+    pub compact: bool,
     /// One of the app's built-in themes; unknown names fall back to the default.
     pub theme: String,
     /// The panel's background opacity, from [`Self::MIN_OPACITY`] to 1.
@@ -124,6 +127,7 @@ impl OverlaySettings {
 impl Default for OverlaySettings {
     fn default() -> Self {
         Self {
+            compact: true,
             theme: "midnight".into(),
             opacity: 0.8,
             text_size: TextSize::Normal,
@@ -170,10 +174,30 @@ pub enum WebSearchMode {
     Searxng,
 }
 
+/// The application's display language. Old installations keep the English interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    English,
+    Turkish,
+}
+
+/// Independent of the interface language so game terminology can stay familiar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerLanguage {
+    #[default]
+    Auto,
+    English,
+    Turkish,
+}
+
 /// How the models answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnswerSettings {
+    pub language: AnswerLanguage,
     pub fast_effort: Effort,
     pub deep_effort: Effort,
     pub web_search: WebSearchMode,
@@ -193,6 +217,7 @@ impl AnswerSettings {
 impl Default for AnswerSettings {
     fn default() -> Self {
         Self {
+            language: AnswerLanguage::Auto,
             // Quick in-game questions don't need much thinking, and less thinking is faster.
             fast_effort: Effort::Low,
             deep_effort: Effort::Default,
@@ -202,18 +227,36 @@ impl Default for AnswerSettings {
     }
 }
 
-/// Everything Cue persists, except API keys, which live in the OS keychain.
+/// Panel preferences shared by all game profiles.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelOptions {
+    /// Empty uses the accent of the active theme.
+    pub accent: String,
+    pub wide: bool,
+    pub square_corners: bool,
+    pub performance: bool,
+}
+
+/// Settings and preferences. Keys and explicitly saved chats are stored separately.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub language: Language,
+    /// A successful first answer completes setup. No conversation data is stored.
+    pub has_answered: bool,
     pub accounts: Vec<ProviderAccount>,
     pub fast_model: Option<ModelRef>,
     pub deep_model: Option<ModelRef>,
     pub hotkeys: Hotkeys,
     pub answers: AnswerSettings,
     pub overlay: OverlaySettings,
+    pub panel: PanelOptions,
     pub games: Vec<GameProfile>,
     pub updates: UpdateSettings,
+    /// Rates the user entered, in USD per million tokens. Usage itself stays in memory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub model_rates: Vec<ModelRate>,
 }
 
 impl Config {
@@ -282,6 +325,12 @@ impl Config {
         self.accounts.iter().find(|account| account.id == id)
     }
 
+    pub fn model_rate(&self, account_id: &str, model: &str) -> Option<&ModelRate> {
+        self.model_rates
+            .iter()
+            .find(|rate| rate.matches(account_id, model))
+    }
+
     /// The profile for a captured window, if the player made one.
     pub fn game_for(&self, app_name: &str, title: &str) -> Option<&GameProfile> {
         find_profile(&self.games, app_name, title)
@@ -308,6 +357,8 @@ impl Config {
     /// Drops every reference to an account that's being removed.
     pub fn forget_account(&mut self, account_id: &str) {
         self.accounts.retain(|account| account.id != account_id);
+        self.model_rates
+            .retain(|rate| rate.model.account_id != account_id);
         let slots = [&mut self.fast_model, &mut self.deep_model]
             .into_iter()
             .chain(
@@ -344,6 +395,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/config.toml");
         let config = Config {
+            language: Language::Turkish,
+            has_answered: true,
             accounts: vec![
                 ProviderAccount {
                     id: "a".into(),
@@ -368,12 +421,14 @@ mod tests {
             }),
             hotkeys: Hotkeys::default(),
             answers: AnswerSettings {
+                language: AnswerLanguage::English,
                 fast_effort: Effort::Medium,
                 deep_effort: Effort::High,
                 web_search: WebSearchMode::Searxng,
                 searxng_url: "http://127.0.0.1:8888".into(),
             },
             overlay: OverlaySettings {
+                compact: false,
                 theme: "ocean".into(),
                 opacity: 0.65,
                 text_size: TextSize::Large,
@@ -390,6 +445,20 @@ mod tests {
             updates: UpdateSettings {
                 check_on_startup: false,
                 install_automatically: true,
+            },
+            model_rates: vec![ModelRate {
+                model: ModelRef {
+                    account_id: "a".into(),
+                    model: "claude-haiku-5-5".into(),
+                },
+                input_usd_per_million: 0.5,
+                output_usd_per_million: 2.0,
+            }],
+            panel: PanelOptions {
+                accent: "mint".into(),
+                wide: true,
+                performance: true,
+                square_corners: true,
             },
         };
 
@@ -436,6 +505,21 @@ mod tests {
         assert_eq!(config.deep_model, pick("kept"));
         assert_eq!(config.games[0].fast_model, None);
         assert_eq!(config.games[0].deep_model, pick("kept"));
+    }
+
+    #[test]
+    fn old_settings_preserve_language_and_overlay_preferences() {
+        let config: Config = toml::from_str(
+            "[answers]\nfast_effort = \"low\"\n[overlay]\nopacity = 0.65\ntheme = \"forest\"",
+        )
+        .unwrap();
+        assert_eq!(config.language, Language::English);
+        assert_eq!(config.answers.language, AnswerLanguage::Auto);
+        assert!(!config.has_answered);
+        assert!(config.model_rates.is_empty());
+        assert!(config.overlay.compact);
+        assert_eq!(config.overlay.theme, "forest");
+        assert_eq!(config.overlay.opacity(), 0.65);
     }
 
     #[test]

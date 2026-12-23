@@ -23,20 +23,32 @@ pub struct ChatCompletions {
     agent: ureq::Agent,
     /// Header that carries the conversation id, for gateways that route on it.
     session_header: Option<&'static str>,
+    /// Some gateways supply a model-specific output budget when omitted.
+    provider_budget: bool,
 }
 
 impl ChatCompletions {
     pub fn new(endpoint: String, api_key: String) -> Self {
+        Self::with_agent(endpoint, api_key, http::agent())
+    }
+
+    pub(super) fn with_agent(endpoint: String, api_key: String, agent: ureq::Agent) -> Self {
         Self {
             endpoint,
             api_key,
-            agent: http::agent(),
+            agent,
             session_header: None,
+            provider_budget: false,
         }
     }
 
     pub fn with_session_header(mut self, name: &'static str) -> Self {
         self.session_header = Some(name);
+        self
+    }
+
+    pub(super) fn with_provider_budget(mut self) -> Self {
+        self.provider_budget = true;
         self
     }
 
@@ -54,11 +66,13 @@ impl ChatCompletions {
             answer.next_round()?;
             let mut body = json!({
                 "model": model,
-                "max_tokens": max_tokens(options.effort),
                 "stream": true,
                 "stream_options": { "include_usage": true },
                 "messages": messages,
             });
+            if !self.provider_budget {
+                body["max_tokens"] = json!(max_tokens(options.effort));
+            }
             if has_tool {
                 body["tools"] = json!([{
                     "type": "function",
@@ -109,19 +123,21 @@ impl ChatCompletions {
 fn messages(conversation: &Conversation, can_search: bool) -> Vec<Value> {
     let system = answer::system_prompt(&conversation.system, can_search);
     let mut messages = vec![json!({ "role": "system", "content": system })];
-    let mut image = conversation.image.as_ref();
-    messages.extend(conversation.turns.iter().map(|turn| match turn.role {
-        Role::User => {
-            let mut content = Vec::new();
-            // The screenshot goes before the first question's text.
-            if let Some(frame) = image.take() {
-                content.push(image_part(frame));
-            }
-            content.push(json!({ "type": "text", "text": turn.text }));
-            json!({ "role": "user", "content": content })
-        }
-        Role::Assistant => json!({ "role": "assistant", "content": turn.text }),
-    }));
+    messages.extend(
+        conversation
+            .turns_with_image()
+            .map(|(turn, image)| match turn.role {
+                Role::User => {
+                    let mut content = Vec::new();
+                    if let Some(frame) = image {
+                        content.push(image_part(frame));
+                    }
+                    content.push(json!({ "type": "text", "text": turn.text }));
+                    json!({ "role": "user", "content": content })
+                }
+                Role::Assistant => json!({ "role": "assistant", "content": turn.text }),
+            }),
+    );
     messages
 }
 
@@ -228,6 +244,7 @@ mod tests {
         Conversation {
             id: "conversation-1".into(),
             system: "be brief".into(),
+            image_turn: 0,
             image: Some(EncodedFrame {
                 width: 1,
                 height: 1,

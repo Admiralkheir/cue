@@ -130,15 +130,12 @@ fn thinking_config(model: &str, effort: Effort) -> Option<Value> {
 }
 
 fn contents(conversation: &Conversation) -> Vec<Value> {
-    let mut image = conversation.image.as_ref();
     conversation
-        .turns
-        .iter()
-        .map(|turn| match turn.role {
+        .turns_with_image()
+        .map(|(turn, image)| match turn.role {
             Role::User => {
                 let mut parts = Vec::new();
-                // The screenshot goes before the first question's text.
-                if let Some(frame) = image.take() {
+                if let Some(frame) = image {
                     parts.push(json!({
                         "inlineData": { "mimeType": EncodedFrame::MEDIA_TYPE, "data": http::base64(frame) },
                     }));
@@ -253,6 +250,7 @@ mod tests {
         Conversation {
             id: "conversation-1".into(),
             system: "be brief".into(),
+            image_turn: 0,
             image: Some(EncodedFrame {
                 width: 1,
                 height: 1,

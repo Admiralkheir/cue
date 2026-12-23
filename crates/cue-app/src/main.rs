@@ -4,6 +4,7 @@
 mod app_state;
 mod game_editor;
 mod hotkeys;
+mod i18n;
 mod logging;
 mod model_picker;
 mod overlay;
@@ -14,9 +15,8 @@ mod themes;
 mod tray;
 mod ui;
 mod updates;
+mod usage;
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::Duration;
 
 use cue_core::Tier;
@@ -27,7 +27,10 @@ use crate::overlay::Overlay;
 use crate::settings::Settings;
 
 fn main() {
-    logging::init();
+    let snapshot = std::env::args().any(|arg| arg == "--snap");
+    if !snapshot {
+        logging::init();
+    }
     let relaunched = std::env::args().any(|arg| arg == cue_core::update::RELAUNCHED_ARG);
     if relaunched {
         tracing::info!(
@@ -35,9 +38,15 @@ fn main() {
             "restarted after an update"
         );
     }
-    let Some(instance) = single_instance::claim(relaunched) else {
-        tracing::info!("Cue is already running; asked it to show its settings");
-        return;
+    // Rendering a snapshot must not activate a player's running instance.
+    let instance = if snapshot {
+        None
+    } else {
+        let Some(instance) = single_instance::claim(relaunched) else {
+            tracing::info!("Cue is already running; asked it to show its settings");
+            return;
+        };
+        Some(instance)
     };
 
     // The icon build.rs embeds in cue.exe, for the title bar, taskbar and Alt+Tab.
@@ -50,12 +59,17 @@ fn main() {
     }
 
     // Every window reads the shared state while drawing, so it comes first.
-    let hub = Hub::new(AppState::load());
+    let state = if snapshot {
+        AppState::snapshot()
+    } else {
+        AppState::load()
+    };
+    i18n::set_language(state.config.language);
+    let hub = Hub::new(state);
 
     // The settings window is the app's main window. Closing it leaves Cue running for the
     // hotkeys; the tray icon brings it back, and is where Cue is quit for good. The icon
     // is added once the app runs and kept until it stops.
-    let tray = Rc::new(RefCell::new(None));
     let mut app = App::new(settings::spec())
         .init({
             let hub = hub.clone();
@@ -69,11 +83,9 @@ fn main() {
         // Runs once the settings window has drawn, and never in headless runs, so those
         // touch neither the keychain nor the network.
         .on_ready({
-            let (hub, tray) = (hub.clone(), tray.clone());
+            let hub = hub.clone();
             move |_| {
-                if tray.borrow().is_none() {
-                    *tray.borrow_mut() = tray::start(&hub);
-                }
+                tray::start(&hub);
                 hub.settings().update(|settings, _| settings.start());
             }
         });
@@ -85,16 +97,19 @@ fn main() {
     hub.connect(app.handle(), overlay.clone(), editor);
 
     // Launching Cue again brings the settings back, reopening them if they were closed.
-    instance.on_later_launch({
-        let hub = hub.clone();
-        move || hub.settings().open()
-    });
+    if let Some(instance) = instance {
+        instance.on_later_launch({
+            let hub = hub.clone();
+            move || hub.settings().open()
+        });
+    }
 
     // Development aid: `CUE_ASK_AFTER=3` acts as if the fast hotkey was pressed after
     // three seconds, for testing without a keyboard shortcut.
-    if let Some(delay) = std::env::var("CUE_ASK_AFTER")
-        .ok()
-        .and_then(|s| s.parse().ok())
+    if !snapshot
+        && let Some(delay) = std::env::var("CUE_ASK_AFTER")
+            .ok()
+            .and_then(|s| s.parse().ok())
     {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(delay));
@@ -105,5 +120,5 @@ fn main() {
     app.run();
     // Removed while quitting, by any route: Windows leaves the icon of an exited app in
     // the notification area until the mouse passes over it.
-    drop(tray.borrow_mut().take());
+    tray::stop();
 }

@@ -52,9 +52,25 @@ pub fn choose_target(windows: &[WindowInfo], own_pid: u32) -> Option<usize> {
     })
 }
 
+/// A local window identity. Never send this to a provider or save it to disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WindowSource {
+    pid: u32,
+    id: u32,
+}
+
+impl WindowSource {
+    fn of(window: &Window) -> Option<Self> {
+        let pid = window.pid().ok()?;
+        let id = window.id().ok()?;
+        (pid != 0 && id != 0).then_some(Self { pid, id })
+    }
+}
+
 /// An encoded frame of the game window, ready to send to a model.
 #[derive(Clone)]
 pub struct Capture {
+    pub source: Option<WindowSource>,
     pub app_name: String,
     pub title: String,
     pub source_width: u32,
@@ -80,8 +96,39 @@ pub struct EncodedFrame {
     pub jpeg: Vec<u8>,
 }
 
+/// Which part of this capture the player wants to share for the conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameArea {
+    #[default]
+    Full,
+    Left,
+    Center,
+    Right,
+    Top,
+    Bottom,
+}
+
 impl EncodedFrame {
     pub const MEDIA_TYPE: &str = "image/jpeg";
+
+    /// Crop locally before building a request. Never fall back to the original on failure.
+    pub fn into_area(self, area: FrameArea) -> Result<Self, image::ImageError> {
+        if area == FrameArea::Full {
+            return Ok(self);
+        }
+        let original = image::load_from_memory_with_format(&self.jpeg, image::ImageFormat::Jpeg)?;
+        let (w, h) = (original.width(), original.height());
+        let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+        let (x, y, width, height) = match area {
+            FrameArea::Full => unreachable!(),
+            FrameArea::Left => (0, 0, half_w, h),
+            FrameArea::Center => ((w - half_w) / 2, 0, half_w, h),
+            FrameArea::Right => (w - half_w, 0, half_w, h),
+            FrameArea::Top => (0, 0, w, half_h),
+            FrameArea::Bottom => (0, h - half_h, w, half_h),
+        };
+        encode_image(original.crop_imm(x, y, width, height))
+    }
 }
 
 impl fmt::Debug for EncodedFrame {
@@ -104,6 +151,14 @@ pub fn capture_focused_window(
     own_pid: u32,
     frontmost_pid: Option<u32>,
 ) -> Result<Capture, CaptureError> {
+    capture_focused(own_pid, frontmost_pid, false)
+}
+
+pub fn capture_focused(
+    own_pid: u32,
+    frontmost_pid: Option<u32>,
+    performance: bool,
+) -> Result<Capture, CaptureError> {
     #[cfg(target_os = "macos")]
     if !screen_access::allowed() {
         return Err(CaptureError::NoScreenAccess);
@@ -114,16 +169,51 @@ pub fn capture_focused_window(
         .map(|window| window_info(window, frontmost_pid))
         .collect();
     let target = &windows[choose_target(&infos, own_pid).ok_or(CaptureError::NoTarget)?];
+    capture_window(target, WindowSource::of(target), performance)
+}
 
+/// The overlay itself may now be focused. Never substitute another window, even
+/// if it has the same title or belongs to the same application.
+pub fn recapture_window(source: WindowSource, performance: bool) -> Result<Capture, CaptureError> {
+    #[cfg(target_os = "macos")]
+    if !screen_access::allowed() {
+        return Err(CaptureError::NoScreenAccess);
+    }
+    let target = Window::all()?
+        .into_iter()
+        .find(|window| WindowSource::of(window) == Some(source))
+        .ok_or(CaptureError::NoTarget)?;
+    if target.is_minimized().unwrap_or(true)
+        || target.width()? < MIN_WIDTH
+        || target.height()? < MIN_HEIGHT
+    {
+        return Err(CaptureError::NoTarget);
+    }
+    capture_window(&target, Some(source), performance)
+}
+
+fn capture_window(
+    target: &Window,
+    source: Option<WindowSource>,
+    performance: bool,
+) -> Result<Capture, CaptureError> {
     let image = target.capture_image()?;
+    if source.is_some() && WindowSource::of(target) != source {
+        return Err(CaptureError::NoTarget);
+    }
     let (source_width, source_height) = image.dimensions();
     Ok(Capture {
+        source,
         app_name: app_name_from(target.app_name().unwrap_or_default()),
         title: target.title().unwrap_or_default(),
         source_width,
         source_height,
-        frame: encode_jpeg(image, MAX_LONG_EDGE)?,
+        frame: encode_capture(image, performance)?,
     })
+}
+
+fn encode_capture(image: RgbaImage, performance: bool) -> Result<EncodedFrame, image::ImageError> {
+    encode_jpeg(image, if performance { 1280 } else { MAX_LONG_EDGE })
 }
 
 #[cfg(target_os = "macos")]
@@ -197,6 +287,10 @@ pub fn encode_jpeg(
     if image.width().max(image.height()) > max_long_edge {
         image = image.resize(max_long_edge, max_long_edge, FilterType::Triangle);
     }
+    encode_image(image)
+}
+
+fn encode_image(image: DynamicImage) -> Result<EncodedFrame, image::ImageError> {
     // JPEG has no alpha channel.
     let rgb = image.into_rgb8();
     let mut jpeg = Vec::new();
@@ -224,6 +318,19 @@ mod tests {
             minimized: false,
             width,
             height,
+        }
+    }
+
+    #[test]
+    fn performance_limits_the_long_edge_without_upscaling() {
+        for (w, h, performance, expected) in [
+            (1600, 900, true, (1280, 720)),
+            (900, 1600, true, (720, 1280)),
+            (1600, 900, false, (1600, 900)),
+            (640, 360, true, (640, 360)),
+        ] {
+            let frame = encode_capture(RgbaImage::new(w, h), performance).unwrap();
+            assert_eq!((frame.width, frame.height), expected);
         }
     }
 
@@ -258,6 +365,41 @@ mod tests {
         assert_eq!(app_name_from(String::new()), "");
         assert_eq!(app_name_from(r"C:\Games\ゲーム".into()), "ゲーム");
         assert_eq!(app_name_from(r"C:\Games\ゲーム.exe".into()), "ゲーム");
+    }
+
+    #[test]
+    fn only_the_selected_area_is_in_the_encoded_image() {
+        let image = RgbaImage::from_fn(161, 101, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let frame = encode_jpeg(image, MAX_LONG_EDGE).unwrap();
+        assert_eq!(
+            frame.clone().into_area(FrameArea::Full).unwrap().jpeg,
+            frame.jpeg
+        );
+        for (area, size, center) in [
+            (FrameArea::Left, (81, 101), (40, 50)),
+            (FrameArea::Center, (81, 101), (80, 50)),
+            (FrameArea::Right, (81, 101), (120, 50)),
+            (FrameArea::Top, (161, 51), (80, 25)),
+            (FrameArea::Bottom, (161, 51), (80, 75)),
+        ] {
+            let part = frame.clone().into_area(area).unwrap();
+            assert_eq!((part.width, part.height), size);
+            let decoded = image::load_from_memory(&part.jpeg).unwrap().into_rgb8();
+            assert_eq!(decoded.dimensions(), size);
+            let pixel = decoded.get_pixel(size.0 / 2, size.1 / 2);
+            // Allow a small color error across the two JPEG encodes.
+            assert!(pixel[0].abs_diff(center.0) < 6 && pixel[1].abs_diff(center.1) < 6);
+        }
+    }
+
+    #[test]
+    fn a_failed_crop_cannot_return_the_original_frame() {
+        let frame = EncodedFrame {
+            width: 100,
+            height: 100,
+            jpeg: vec![42],
+        };
+        assert!(frame.into_area(FrameArea::Center).is_err());
     }
 
     #[test]
