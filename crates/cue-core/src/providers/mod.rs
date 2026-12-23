@@ -48,6 +48,30 @@ pub enum ProviderError {
     Protocol(String),
 }
 
+impl ProviderError {
+    /// Names the failure for the log. The message itself can repeat what the player asked,
+    /// so it's only ever shown on screen.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingKey => "missing_key",
+            Self::Unsupported(_) => "unsupported",
+            Self::Configuration(_) => "configuration",
+            Self::Http { .. } => "http",
+            Self::Api(_) => "api",
+            Self::Network(_) => "network",
+            Self::Protocol(_) => "protocol",
+        }
+    }
+
+    /// The HTTP status the provider answered with, for the log.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
     EndTurn,

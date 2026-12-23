@@ -30,6 +30,18 @@ pub enum CaptureError {
     Encode(#[from] image::ImageError),
 }
 
+impl CaptureError {
+    /// Names the failure for the log, without details that could describe the window.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NoScreenAccess => "no_screen_access",
+            Self::NoTarget => "no_target",
+            Self::Capture(_) => "capture",
+            Self::Encode(_) => "encode",
+        }
+    }
+}
+
 /// What we know about an on-screen window when picking the capture target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowInfo {

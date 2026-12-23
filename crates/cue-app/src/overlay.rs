@@ -442,7 +442,7 @@ impl Overlay {
                 }))
             }
             Err(err) => {
-                tracing::warn!(kind = ?std::mem::discriminant(&err), "capture failed");
+                tracing::warn!(kind = err.kind(), "capture failed");
                 Status::Failed(Failure {
                     needs_screen_access: matches!(err, CaptureError::NoScreenAccess),
                     message: capture_error(&err),
@@ -2114,6 +2114,14 @@ struct Question<'a> {
     performance: bool,
 }
 
+/// Why a request failed. Only `kind` and `status` go in the log: the message is the
+/// provider's own and can repeat the question.
+struct RequestFailure {
+    message: String,
+    kind: &'static str,
+    status: Option<u16>,
+}
+
 /// Runs one streamed request on a background thread, forwarding text as it arrives.
 fn request_answer(
     question: Question<'_>,
@@ -2151,9 +2159,9 @@ fn request_answer(
         turns = conversation.turns.len(),
         "asking"
     );
-    let describe = |err: ProviderError| {
+    let explain = |err: &ProviderError| {
         if account.kind == cue_core::ProviderKind::Evren {
-            return format!("{name}: {}", crate::i18n::evren_error(&err));
+            return format!("{name}: {}", crate::i18n::evren_error(err));
         }
         let rejected_key = matches!(
             err,
@@ -2178,13 +2186,22 @@ fn request_answer(
         };
         format!("{name}: {err}{hint}")
     };
+    let describe = |err: ProviderError| RequestFailure {
+        message: explain(&err),
+        kind: err.kind(),
+        status: err.status(),
+    };
     let key = if account.kind.needs_api_key() {
         secrets::api_key(&account.id)
     } else {
         Ok(None)
     };
     let result = key
-        .map_err(|err| format!("{name}: {err}"))
+        .map_err(|err| RequestFailure {
+            message: format!("{name}: {err}"),
+            kind: "keychain",
+            status: None,
+        })
         .and_then(|key| providers::connect(account, key).map_err(describe))
         .and_then(|client| {
             stream_answer(
@@ -2210,9 +2227,16 @@ fn request_answer(
             elapsed_ms,
             "answered"
         ),
-        Err(_) => tracing::warn!(provider, model, elapsed_ms, "request failed"),
+        Err(failure) => tracing::warn!(
+            provider,
+            model,
+            kind = failure.kind,
+            status = failure.status,
+            elapsed_ms,
+            "request failed"
+        ),
     }
-    result
+    result.map_err(|failure| failure.message)
 }
 
 fn stream_answer(

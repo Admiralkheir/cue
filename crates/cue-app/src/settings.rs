@@ -314,7 +314,10 @@ impl Settings {
         in_background("cue-list-models", move || {
             let id = account.id.clone();
             let key = if account.kind.needs_api_key() {
-                secrets::api_key(&account.id).map_err(|err| err.to_string())
+                secrets::api_key(&account.id).map_err(|err| {
+                    tracing::warn!(account = %id, kind = "keychain", "couldn't list models");
+                    err.to_string()
+                })
             } else {
                 Ok(None)
             };
@@ -322,6 +325,12 @@ impl Settings {
                 providers::connect(&account, key)
                     .and_then(|provider| provider.list_models())
                     .map_err(|err| {
+                        tracing::warn!(
+                            account = %id,
+                            kind = err.kind(),
+                            status = err.status(),
+                            "couldn't list models"
+                        );
                         if account.kind == ProviderKind::Evren {
                             crate::i18n::evren_error(&err)
                         } else {
@@ -349,10 +358,7 @@ impl Settings {
                 self.hub.state().models.insert(id.clone(), models);
                 status
             }
-            Err(err) => {
-                tracing::warn!(account = %id, "couldn't list models");
-                ModelStatus::Failed(err)
-            }
+            Err(err) => ModelStatus::Failed(err),
         };
         self.model_status.insert(id, status);
         self.apply_recommendations();
