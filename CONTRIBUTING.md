@@ -53,7 +53,8 @@ tests need no API keys or network access.
 
 Cue logs to `~/Library/Logs/Cue` (macOS), `%LOCALAPPDATA%\Cue\logs` (Windows) or
 `~/.local/state/cue` (Linux), one file per day, kept for a week. `CUE_LOG=debug` turns up
-the detail. Never log API keys, screenshots, questions, answers or window titles.
+the detail. Never log API keys, screenshots, questions, answers or window titles. The HTTP
+client writes API keys at `trace`, so Cue drops those lines whatever `CUE_LOG` says.
 
 ## Handy for development
 
