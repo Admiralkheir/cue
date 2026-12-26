@@ -147,6 +147,7 @@ pub struct Settings {
     model_status: HashMap<String, ModelStatus>,
     fast_picker: SelectState,
     deep_picker: SelectState,
+    fallback_picker: SelectState,
     /// One recorder per entry of [`PRESSES`].
     recorders: [ShortcutRecorderState; 3],
     /// Shortcuts that couldn't be registered, with why.
@@ -201,6 +202,7 @@ impl Settings {
             model_status: HashMap::new(),
             fast_picker: SelectState::new(),
             deep_picker: SelectState::new(),
+            fallback_picker: SelectState::new(),
             recorders: recorders(&hotkeys),
             hotkey_problems: Vec::new(),
             searxng_input: TextEdit::new(searxng_url),
@@ -437,6 +439,14 @@ impl Settings {
         self.save_now();
         // A profile's "use the default" entry names the default.
         self.hub.refresh();
+    }
+
+    fn pick_fallback(&mut self, id: &str) {
+        let Some(model) = model_picker::from_id(id) else {
+            return;
+        };
+        self.hub.state().config.fallback_model = model;
+        self.save_now();
     }
 
     fn add_account(&mut self) {
@@ -1638,6 +1648,33 @@ fn model_select(
         .build(k, layer)
 }
 
+fn fallback_select(k: &Kit, layer: &mut Vec<El>, settings: &Settings, state: &AppState) -> El {
+    let available = model_picker::available(&state.config, &state.models);
+    let mut choices = vec![model_picker::none_choice()];
+    choices.extend(model_picker::choices(&available, None));
+    let picked = &state.config.fallback_model;
+    let current = model_picker::id_of(picked);
+    let unlisted = picked
+        .as_ref()
+        .filter(|model| !choices.iter().any(|choice| choice.is(model)))
+        .map(|model| model.model.clone());
+    Select::options(
+        "fallback-model",
+        choices.iter().map(model_picker::ModelChoice::option),
+    )
+    .label(tr("Fallback model", "Yedek model"))
+    .current(Some(&current))
+    .current_label(unlisted)
+    .appearance(SelectAppearance::Field)
+    .fill()
+    .match_trigger_width()
+    .open_state(&settings.fallback_picker, |settings: &mut Settings| {
+        &mut settings.fallback_picker
+    })
+    .on_choose(|settings: &mut Settings, id, _| settings.pick_fallback(id))
+    .build(k, layer)
+}
+
 fn effort_control(k: &Kit, key: &str, current: Effort, tier: Tier) -> El {
     let labels = Effort::ALL.map(|effort| match effort {
         Effort::Default => tr("Auto", "Otomatik"),
@@ -1861,6 +1898,19 @@ fn models_page(
                         .to_owned(),
                     ),
                     model_select(k, layer, settings, state, Tier::Deep),
+                ),
+                ui::stacked(
+                    k,
+                    "fallback",
+                    tr("Fallback", "Yedek"),
+                    Some(
+                        tr(
+                            "Cue asks this model if the first one fails before answering. The screenshot and conversation then go to its provider too.",
+                            "İlk model yanıt vermeden hata verirse Cue bu modele sorar. Görüntü ve sohbet o zaman bu modelin sağlayıcısına da gönderilir.",
+                        )
+                        .to_owned(),
+                    ),
+                    fallback_select(k, layer, settings, state),
                 ),
             ],
         )

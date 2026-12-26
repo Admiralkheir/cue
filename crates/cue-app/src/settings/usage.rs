@@ -337,17 +337,21 @@ fn rate_options(state: &AppState) -> Vec<SelectOption> {
                     .map(|model| model.id.as_str()),
             );
         }
-        let picks = [&state.config.fast_model, &state.config.deep_model]
-            .into_iter()
-            .chain(
-                state
-                    .config
-                    .games
-                    .iter()
-                    .flat_map(|game| [&game.fast_model, &game.deep_model]),
-            )
-            .flatten()
-            .chain(state.config.model_rates.iter().map(|rate| &rate.model));
+        let config = &state.config;
+        let picks = [
+            &config.fast_model,
+            &config.deep_model,
+            &config.fallback_model,
+        ]
+        .into_iter()
+        .chain(
+            config
+                .games
+                .iter()
+                .flat_map(|game| [&game.fast_model, &game.deep_model]),
+        )
+        .flatten()
+        .chain(config.model_rates.iter().map(|rate| &rate.model));
         models.extend(
             picks
                 .filter(|pick| pick.account_id == account.id)
