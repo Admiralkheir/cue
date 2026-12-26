@@ -98,6 +98,14 @@ pub fn choices(
         .collect()
 }
 
+/// A first entry for leaving an optional model out.
+pub fn none_choice() -> ModelChoice {
+    ModelChoice {
+        title: tr("None", "Yok").to_owned(),
+        value: None,
+    }
+}
+
 /// A first entry that falls back to the global pick, described as `default_label`.
 pub fn default_choice(default_label: &str) -> ModelChoice {
     ModelChoice {

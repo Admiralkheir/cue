@@ -3,11 +3,13 @@
 mod actions;
 mod area;
 mod dictation;
+mod fallback;
 mod plan;
 mod read_aloud;
 mod refresh;
 mod voice;
 
+use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,6 +152,8 @@ struct Pending {
     text: String,
     /// A web search is running: its query, or an empty one when the provider doesn't say.
     searching: Option<String>,
+    /// The fallback model, once it's the one being asked.
+    fallback: Option<String>,
     cancel: Arc<AtomicBool>,
     started: Instant,
     first_text: Option<Duration>,
@@ -162,6 +166,7 @@ impl Pending {
             request,
             text: String::new(),
             searching: None,
+            fallback: None,
             cancel: Default::default(),
             started: Instant::now(),
             first_text: None,
@@ -184,12 +189,27 @@ impl Pending {
 enum Update {
     Text(String),
     Searching(Option<String>),
+    /// The picked model failed, and this one is asked instead.
+    Fallback(String),
 }
 
 enum Note {
     Info(String),
     Usage(String),
+    /// Another model than the picked one answered. The details say why.
+    Fallback {
+        notice: String,
+        details: String,
+    },
     Error(String),
+}
+
+/// A finished answer, on its way back from the request thread.
+struct Answer {
+    /// The model and account that answered, and the cost if its rates are known.
+    label: String,
+    completion: Completion,
+    switched: Option<fallback::Switched>,
 }
 
 /// The capture's thumbnail as RGBA pixels, decoded off the UI thread.
@@ -499,7 +519,7 @@ impl Overlay {
             return;
         }
 
-        let (target, answers, performance, hint_level) = {
+        let (targets, answers, performance, hint_level) = {
             let state = hub.state();
             let config = &state.config;
             let game = session.game(config);
@@ -509,16 +529,14 @@ impl Overlay {
                 .conversation
                 .refresh_game(&session.capture, game, hint_level);
             session.conversation.apply_language(config.answers.language);
-            let target = request_target(config, session.tier, game)
-                .map(|(account, model)| (account.clone(), model.to_owned()));
             (
-                target,
+                fallback::targets(config, session.tier, game),
                 config.answers.clone(),
                 config.panel.performance,
                 hint_level,
             )
         };
-        let Some((account, model)) = target else {
+        let Some((picked, fallback)) = targets else {
             session.note = Some(Note::Error(missing_model(session.tier).into()));
             return;
         };
@@ -543,31 +561,53 @@ impl Overlay {
         self.input.clear();
         tx.scroll_to_bottom(CONVERSATION_KEY);
 
-        // Shown under the answer, so it's clear which key paid for it.
-        let label = format!("{model} · {}", account_label(&account));
         let overlay = hub.overlay().clone();
         in_background("cue-request", move || {
-            let question = Question {
-                account: &account,
-                model: &model,
-                tier,
-                answers: &answers,
-                conversation: &conversation,
-                performance,
-            };
-            let result = request_answer(question, &cancel, &|update| {
+            let send = |update| {
                 overlay.update(move |overlay, _| overlay.apply(id, request, update));
+            };
+            let has_text = Cell::new(false);
+            let switch = |fallback: &fallback::Target| {
+                let welcome = !has_text.get() && !cancel.load(Ordering::Relaxed);
+                if welcome {
+                    send(Update::Fallback(fallback.model.clone()));
+                }
+                welcome
+            };
+            let result = fallback::ask(&picked, fallback.as_ref(), &switch, &|target| {
+                let question = Question {
+                    account: &target.account,
+                    model: &target.model,
+                    tier,
+                    answers: &answers,
+                    conversation: &conversation,
+                    performance,
+                };
+                request_answer(question, &cancel, &|update| {
+                    if matches!(&update, Update::Text(text) if !text.trim().is_empty()) {
+                        has_text.set(true);
+                    }
+                    send(update);
+                })
             })
-            .map(|completion| {
+            .map(|answered| {
+                let fallback::Target { account, model } = answered.target;
+                let completion = answered.answer;
                 let cost = hub
                     .state()
-                    .record_usage(&account.id, &model, &completion.usage);
+                    .record_usage(&account.id, model, &completion.usage);
                 hub.settings().update(|_, _| {});
+                // Shown under the answer, so it's clear which key paid for it.
+                let label = answered.target.label();
                 let label = match cost {
                     Some(usd) => format!("{label} · ≈ {}", crate::usage::format_usd(usd)),
                     None => label,
                 };
-                (label, completion)
+                Answer {
+                    label,
+                    completion,
+                    switched: answered.switched,
+                }
             });
             overlay.update(move |overlay, tx| overlay.finish(id, request, result, tx));
         });
@@ -664,16 +704,15 @@ impl Overlay {
                 pending.text.push_str(&piece);
             }
             Update::Searching(query) => pending.searching = Some(query.unwrap_or_default()),
+            Update::Fallback(model) => {
+                pending.searching = None;
+                pending.text.clear();
+                pending.fallback = Some(model);
+            }
         }
     }
 
-    fn finish(
-        &mut self,
-        id: u64,
-        request: u64,
-        result: Result<(String, Completion), String>,
-        tx: &mut Tx,
-    ) {
+    fn finish(&mut self, id: u64, request: u64, result: Result<Answer, String>, tx: &mut Tx) {
         let Some(session) = self.session_mut(id) else {
             return;
         };
@@ -687,17 +726,17 @@ impl Overlay {
         // The usage note rises in under the answer.
         tx.animated();
 
-        let completion = match result {
-            Ok((label, completion)) => Some((label, completion)),
+        let answer = match result {
+            Ok(answer) => Some(answer),
             Err(message) => {
                 session.note = Some(Note::Error(message));
                 None
             }
         };
-        let answered = matches!(&completion, Some((_, c)) if c.stop != StopReason::Cancelled)
+        let stop = answer.as_ref().map(|answer| &answer.completion.stop);
+        let answered = stop.is_some_and(|stop| *stop != StopReason::Cancelled)
             && !pending.text.trim().is_empty();
-        let successful =
-            answered && matches!(&completion, Some((_, c)) if c.stop == StopReason::EndTurn);
+        let successful = answered && stop == Some(&StopReason::EndTurn);
         let mut unanswered = None;
         if answered {
             session.conversation.push(Role::Assistant, pending.text);
@@ -705,7 +744,12 @@ impl Overlay {
             // No answer: put the question back so it can be retried or edited.
             unanswered = Some(question.text);
         }
-        if let Some((label, Completion { stop, usage })) = completion {
+        if let Some(Answer {
+            label,
+            completion: Completion { stop, usage },
+            switched,
+        }) = answer
+        {
             session.note = match stop {
                 StopReason::EndTurn if !answered => Some(Note::Error(
                     tr(
@@ -733,13 +777,20 @@ impl Overlay {
                             crate::i18n::elapsed_label(pending.started.elapsed()),
                         )
                     });
-                    Some(Note::Usage(format!(
+                    let usage = format!(
                         "{label} · {} {}{cached} / {} {}{searches}{timing}",
                         usage.input_tokens,
                         tr("input tokens", "girdi tokenı"),
                         usage.output_tokens,
                         tr("output tokens", "çıktı tokenı"),
-                    )))
+                    );
+                    Some(match switched {
+                        Some(switched) => Note::Fallback {
+                            notice: switched.notice,
+                            details: format!("{}\n{usage}", switched.error),
+                        },
+                        None => Note::Usage(usage),
+                    })
                 }
                 StopReason::MaxTokens => Some(Note::Error(
                     tr(
@@ -1207,9 +1258,14 @@ fn pending_status(pending: &Pending) -> Option<String> {
             .replace("{query}", query),
         ),
         None if pending.text.trim().is_empty() => {
-            let thinking = tr("Thinking…", "Düşünüyor…");
+            let thinking = match &pending.fallback {
+                Some(model) => {
+                    tr("Asking {model} instead…", "{model} deneniyor…").replace("{model}", model)
+                }
+                None => tr("Thinking…", "Düşünüyor…").to_owned(),
+            };
             Some(match pending.waiting_seconds {
-                0 => thinking.into(),
+                0 => thinking,
                 seconds => format!("{thinking} · {seconds} {}", tr("s", "sn")),
             })
         }
@@ -1612,6 +1668,10 @@ fn session_view(
     let note = session.note.as_ref().and_then(|note| match note {
         Note::Usage(_) if !session.details => None,
         Note::Usage(text) | Note::Info(text) => Some(response_note(theme, text, false)),
+        Note::Fallback { notice, details } if session.details => {
+            Some(response_note(theme, &format!("{notice}\n{details}"), false))
+        }
+        Note::Fallback { notice, .. } => Some(response_note(theme, notice, false)),
         Note::Error(text) => Some(response_note(theme, text, true)),
     });
 
@@ -2604,6 +2664,21 @@ pub mod preview {
                         ));
                     }
                 }),
+                ("fallback", |overlay: &mut Overlay| {
+                    configure_models(overlay);
+                    if let Status::Session(session) = &mut overlay.status {
+                        session.pending = None;
+                        session.conversation.turns.truncate(2);
+                        session.note = Some(Note::Fallback {
+                            notice: super::tr(
+                                "claude-haiku couldn't answer, so claude-sonnet did.",
+                                "claude-haiku yanıt veremedi, claude-sonnet yanıtladı.",
+                            )
+                            .into(),
+                            details: "Anthropic (Claude): the provider returned HTTP 529: Overloaded\nclaude-sonnet · 1840 / 96".into(),
+                        });
+                    }
+                }),
                 ("area", |overlay: &mut Overlay| {
                     fresh(overlay);
                     if let Status::Session(session) = &mut overlay.status {
@@ -2809,6 +2884,7 @@ mod tests {
             pieces.borrow_mut().push(match update {
                 Update::Text(s) => s,
                 Update::Searching(_) => "[search]".to_owned(),
+                Update::Fallback(_) => "[fallback]".to_owned(),
             })
         };
         let mut batch = StreamBatch::default();
@@ -2849,6 +2925,43 @@ mod tests {
             suggested_questions(Some(&game), "Game", cue_core::Language::English),
             ["First", "Second", "Third"]
         );
+    }
+
+    #[test]
+    fn an_answer_from_the_fallback_says_so_and_keeps_the_reason_for_the_details() {
+        let mut overlay = overlay_with_capture();
+        let session = overlay.session_mut(1).unwrap();
+        session.conversation.push(Role::User, "Where?");
+        session.pending = Some(Pending::new(1));
+
+        overlay.apply(1, 1, Update::Fallback("backup".into()));
+        let pending = overlay.session_mut(1).unwrap().pending.as_ref().unwrap();
+        assert!(pending_status(pending).unwrap().contains("backup"));
+
+        overlay.apply(1, 1, Update::Text("Left.".into()));
+        overlay.finish(
+            1,
+            1,
+            Ok(Answer {
+                label: "backup".into(),
+                completion: Completion {
+                    stop: StopReason::EndTurn,
+                    usage: Default::default(),
+                },
+                switched: Some(fallback::Switched {
+                    notice: "backup answered".into(),
+                    error: "no credit".into(),
+                }),
+            }),
+            &mut Tx::default(),
+        );
+        let session = overlay.session_mut(1).unwrap();
+        assert_eq!(session.latest_answer(), Some("Left."));
+        let Some(Note::Fallback { notice, details }) = &session.note else {
+            panic!("the player should see who answered");
+        };
+        assert_eq!(notice, "backup answered");
+        assert!(details.starts_with("no credit\n"));
     }
 
     #[test]
@@ -2971,13 +3084,14 @@ mod tests {
         overlay.finish(
             1,
             1,
-            Ok((
-                "local model".into(),
-                Completion {
+            Ok(Answer {
+                label: "local model".into(),
+                completion: Completion {
                     stop: StopReason::EndTurn,
                     usage: Default::default(),
                 },
-            )),
+                switched: None,
+            }),
             &mut Tx::default(),
         );
 

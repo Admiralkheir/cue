@@ -275,6 +275,9 @@ pub struct Config {
     pub accounts: Vec<ProviderAccount>,
     pub fast_model: Option<ModelRef>,
     pub deep_model: Option<ModelRef>,
+    /// Asked when the picked model fails before it says anything. Off until the user picks
+    /// one, because the screenshot then goes to this model's provider as well.
+    pub fallback_model: Option<ModelRef>,
     pub hotkeys: Hotkeys,
     pub answers: AnswerSettings,
     pub overlay: OverlaySettings,
@@ -381,18 +384,29 @@ impl Config {
             .or_else(|| self.model_for(tier))
     }
 
+    /// The model to try after `failed`, unless that's the same one.
+    pub fn fallback_for(&self, failed: &ModelRef) -> Option<&ModelRef> {
+        self.fallback_model
+            .as_ref()
+            .filter(|model| *model != failed)
+    }
+
     /// Drops every reference to an account that's being removed.
     pub fn forget_account(&mut self, account_id: &str) {
         self.accounts.retain(|account| account.id != account_id);
         self.model_rates
             .retain(|rate| rate.model.account_id != account_id);
-        let slots = [&mut self.fast_model, &mut self.deep_model]
-            .into_iter()
-            .chain(
-                self.games
-                    .iter_mut()
-                    .flat_map(|game| [&mut game.fast_model, &mut game.deep_model]),
-            );
+        let slots = [
+            &mut self.fast_model,
+            &mut self.deep_model,
+            &mut self.fallback_model,
+        ]
+        .into_iter()
+        .chain(
+            self.games
+                .iter_mut()
+                .flat_map(|game| [&mut game.fast_model, &mut game.deep_model]),
+        );
         for slot in slots {
             if slot
                 .as_ref()
@@ -445,6 +459,10 @@ mod tests {
             deep_model: Some(ModelRef {
                 account_id: "a".into(),
                 model: "claude-sonnet-5-5".into(),
+            }),
+            fallback_model: Some(ModelRef {
+                account_id: "o".into(),
+                model: "gpt-6-sol".into(),
             }),
             hotkeys: Hotkeys::default(),
             answers: AnswerSettings {
@@ -521,6 +539,7 @@ mod tests {
         let mut config = Config {
             fast_model: pick("gone"),
             deep_model: pick("kept"),
+            fallback_model: pick("gone"),
             games: vec![GameProfile {
                 fast_model: pick("gone"),
                 deep_model: pick("kept"),
@@ -532,6 +551,7 @@ mod tests {
         config.forget_account("gone");
         assert_eq!(config.fast_model, None);
         assert_eq!(config.deep_model, pick("kept"));
+        assert_eq!(config.fallback_model, None);
         assert_eq!(config.games[0].fast_model, None);
         assert_eq!(config.games[0].deep_model, pick("kept"));
     }
@@ -547,6 +567,7 @@ mod tests {
         assert_eq!(config.answers.hint_level, HintLevel::Full);
         assert!(!config.has_answered);
         assert!(config.model_rates.is_empty());
+        assert_eq!(config.fallback_model, None);
         assert!(config.overlay.compact);
         assert_eq!(config.overlay.theme, "forest");
         assert_eq!(config.overlay.opacity(), 0.65);

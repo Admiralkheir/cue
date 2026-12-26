@@ -51,6 +51,16 @@ your next question. Questions about facts on the screen get a direct answer at
 every level. Short plans and highlighted steps appear only with **Full**.
 This is an instruction to the model, so an answer can still give away too much.
 
+### Fallback model
+
+Under **Models & answers**, you can choose a **Fallback** for when the picked
+model fails, for example because of an outage, a used-up quota or a missing key.
+It's off until you choose one, because Cue then sends the screenshot and
+conversation to that model's provider too. Cue switches only while no text has
+arrived, never after you press stop or the model declines to answer. A line under
+the answer says which model gave it, and the capture details show the reason. A
+provider that doesn't respond at all can take up to two minutes to fail.
+
 ### Dota 2 tactics
 
 Choose **Tactics** before asking or after any answer. Pick a topic to add a
