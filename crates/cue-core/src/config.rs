@@ -193,11 +193,37 @@ pub enum AnswerLanguage {
     Turkish,
 }
 
+/// How much of a solution an answer gives away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HintLevel {
+    /// A small clue to think about.
+    Hint,
+    /// The direction and the first step.
+    Guide,
+    #[default]
+    Full,
+}
+
+impl HintLevel {
+    pub const ALL: [Self; 3] = [Self::Hint, Self::Guide, Self::Full];
+
+    /// The next level up, starting over after the full solution.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Hint => Self::Guide,
+            Self::Guide => Self::Full,
+            Self::Full => Self::Hint,
+        }
+    }
+}
+
 /// How the models answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnswerSettings {
     pub language: AnswerLanguage,
+    pub hint_level: HintLevel,
     pub fast_effort: Effort,
     pub deep_effort: Effort,
     pub web_search: WebSearchMode,
@@ -218,6 +244,7 @@ impl Default for AnswerSettings {
     fn default() -> Self {
         Self {
             language: AnswerLanguage::Auto,
+            hint_level: HintLevel::default(),
             // Quick in-game questions don't need much thinking, and less thinking is faster.
             fast_effort: Effort::Low,
             deep_effort: Effort::Default,
@@ -422,6 +449,7 @@ mod tests {
             hotkeys: Hotkeys::default(),
             answers: AnswerSettings {
                 language: AnswerLanguage::English,
+                hint_level: HintLevel::Guide,
                 fast_effort: Effort::Medium,
                 deep_effort: Effort::High,
                 web_search: WebSearchMode::Searxng,
@@ -516,6 +544,7 @@ mod tests {
         .unwrap();
         assert_eq!(config.language, Language::English);
         assert_eq!(config.answers.language, AnswerLanguage::Auto);
+        assert_eq!(config.answers.hint_level, HintLevel::Full);
         assert!(!config.has_answered);
         assert!(config.model_rates.is_empty());
         assert!(config.overlay.compact);

@@ -2,7 +2,7 @@
 //! lock, so reading a label must not try to acquire it again.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cue_core::{Language, ProviderAccount, ProviderKind, TextSize};
+use cue_core::{HintLevel, Language, ProviderAccount, ProviderKind, TextSize};
 
 static TURKISH: AtomicBool = AtomicBool::new(false);
 
@@ -38,6 +38,14 @@ pub fn text_size_label(size: TextSize) -> &'static str {
             TextSize::ExtraLarge => "Çok büyük",
         },
     )
+}
+
+pub fn hint_level_label(level: HintLevel) -> &'static str {
+    match level {
+        HintLevel::Hint => tr("Hint", "İpucu"),
+        HintLevel::Guide => tr("Guide", "Yol göster"),
+        HintLevel::Full => tr("Full", "Tam çözüm"),
+    }
 }
 
 pub fn provider_label(kind: ProviderKind) -> &'static str {

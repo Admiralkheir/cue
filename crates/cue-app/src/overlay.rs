@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use cue_core::providers::{self, Completion, Event, Options, ProviderError, Search, StopReason};
 use cue_core::search::SearxNg;
 use cue_core::{
-    AnswerSettings, Capture, CaptureError, Config, Conversation, GameProfile, OverlayPosition,
-    OverlaySettings, ProviderAccount, Role, TextSize, Tier, WebSearchMode,
+    AnswerSettings, Capture, CaptureError, Config, Conversation, GameProfile, HintLevel,
+    OverlayPosition, OverlaySettings, ProviderAccount, Role, TextSize, Tier, WebSearchMode,
     capture::capture_focused, secrets,
 };
 use rune::{
@@ -32,7 +32,7 @@ use rune_kit::{
 
 use crate::app_state::Hub;
 use crate::hotkeys::{self, Press};
-use crate::i18n::{account_label, tr};
+use crate::i18n::{account_label, hint_level_label, tr};
 use crate::themes::{self, OverlayTheme};
 use crate::{game_editor, platform, ui};
 
@@ -96,6 +96,8 @@ struct Session {
     favorite_page: Option<usize>,
     details: bool,
     tactics: bool,
+    /// Picked for this conversation, instead of the game's or the global level.
+    hint_level: Option<HintLevel>,
     refreshing: bool,
     thumbnail: Option<Pixels>,
     conversation: Conversation,
@@ -112,6 +114,12 @@ impl Session {
 
     fn game<'a>(&self, config: &'a Config) -> Option<&'a GameProfile> {
         config.game_for(&self.capture.app_name, &self.capture.title)
+    }
+
+    fn hint_level(&self, config: &Config) -> HintLevel {
+        self.hint_level
+            .or_else(|| self.game(config)?.hint_level)
+            .unwrap_or(config.answers.hint_level)
     }
 
     /// The current streamed text takes precedence as soon as there is something to read.
@@ -440,6 +448,7 @@ impl Overlay {
                     favorite_page: None,
                     details: false,
                     tactics: false,
+                    hint_level: None,
                     pending: None,
                     note: None,
                 }))
@@ -490,16 +499,24 @@ impl Overlay {
             return;
         }
 
-        let (target, answers, performance) = {
+        let (target, answers, performance, hint_level) = {
             let state = hub.state();
             let config = &state.config;
             let game = session.game(config);
             // Notes may have changed since the capture.
-            session.conversation.refresh_game(&session.capture, game);
+            let hint_level = session.hint_level(config);
+            session
+                .conversation
+                .refresh_game(&session.capture, game, hint_level);
             session.conversation.apply_language(config.answers.language);
             let target = request_target(config, session.tier, game)
                 .map(|(account, model)| (account.clone(), model.to_owned()));
-            (target, config.answers.clone(), config.panel.performance)
+            (
+                target,
+                config.answers.clone(),
+                config.panel.performance,
+                hint_level,
+            )
         };
         let Some((account, model)) = target else {
             session.note = Some(Note::Error(missing_model(session.tier).into()));
@@ -519,7 +536,10 @@ impl Overlay {
         let cancel = pending.cancel.clone();
         session.pending = Some(pending);
         session.note = None;
-        let (id, tier, conversation) = (session.id, session.tier, session.conversation.clone());
+        let (id, tier) = (session.id, session.tier);
+        let conversation = session
+            .conversation
+            .for_request(hint_level, answers.language);
         self.input.clear();
         tx.scroll_to_bottom(CONVERSATION_KEY);
 
@@ -594,6 +614,19 @@ impl Overlay {
         {
             session.tier = tier;
         }
+    }
+
+    /// Only for this conversation, from the next question on.
+    fn change_hint_level(&mut self, tx: &mut Tx) {
+        let Status::Session(session) = &mut self.status else {
+            return;
+        };
+        if session.pending.is_some() {
+            return;
+        }
+        let level = session.hint_level(&self.hub.state().config);
+        session.hint_level = Some(level.next());
+        self.focus_question(tx);
     }
 
     /// Stops the answer on its way. What has arrived stays; with nothing yet, the question
@@ -1325,6 +1358,7 @@ fn request_model_row(
     tier: Tier,
     model: Option<String>,
     other_tier: Option<Tier>,
+    hint_level: HintLevel,
     theme: &OverlayTheme,
     k: &Kit,
 ) -> El {
@@ -1346,6 +1380,18 @@ fn request_model_row(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
+        )
+        .child(
+            Button::new(format!(
+                "{}: {}",
+                tr("Help", "Yardım"),
+                hint_level_label(hint_level)
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .on_press_tx(Overlay::change_hint_level)
+            .build(k)
+            .key("hint-level"),
         )
         .children(other_tier.map(|tier| {
             let action = match tier {
@@ -1384,7 +1430,7 @@ fn session_view(
     let dota = cue_core::games::is_dota_app(&capture.app_name);
     let show_tactics =
         dota && session.tactics && session.pending.is_none() && !overlay.left_on_screen;
-    let (title, notes_label, suggestions_to_show, model, other_tier, tactics) = {
+    let (title, notes_label, suggestions_to_show, model, other_tier, hint_level, tactics) = {
         let state = hub.state();
         let config = &state.config;
         let game = session.game(config);
@@ -1431,6 +1477,7 @@ fn session_view(
             suggestions_to_show,
             model,
             other_tier,
+            session.hint_level(config),
             tactics,
         )
     };
@@ -1613,10 +1660,9 @@ fn session_view(
             .w_full()
             .gap(4.0)
             .children(
-                session
-                    .pending
-                    .is_none()
-                    .then(|| request_model_row(session.tier, model, other_tier, theme, k)),
+                session.pending.is_none().then(|| {
+                    request_model_row(session.tier, model, other_tier, hint_level, theme, k)
+                }),
             )
             .child(
                 el().key(QUESTION_KEY).w_full().child(
@@ -2365,6 +2411,7 @@ pub mod preview {
             favorite_page: None,
             details: false,
             tactics: false,
+            hint_level: None,
             thumbnail: Some(Pixels::from_rgba(width, height, gradient.into_raw())),
             conversation,
             pending: Some(Pending {
@@ -2611,6 +2658,44 @@ mod tests {
     use crate::app_state::AppState;
     use cue_core::{EncodedFrame, ModelRef, ProviderKind};
 
+    #[test]
+    fn the_game_overrides_the_help_level_and_the_conversation_overrides_the_game() {
+        let mut overlay = overlay_with_capture();
+        let level = |overlay: &Overlay| {
+            let Status::Session(session) = &overlay.status else {
+                panic!("no session");
+            };
+            session.hint_level(&overlay.hub.state().config)
+        };
+        assert_eq!(level(&overlay), HintLevel::Full);
+
+        overlay.hub.state().config.answers.hint_level = HintLevel::Guide;
+        assert_eq!(level(&overlay), HintLevel::Guide);
+
+        let mut game = GameProfile::for_window("Game", "Game");
+        game.hint_level = Some(HintLevel::Hint);
+        overlay.hub.state().config.games.push(game);
+        assert_eq!(level(&overlay), HintLevel::Hint);
+
+        overlay.change_hint_level(&mut Tx::default());
+        assert_eq!(level(&overlay), HintLevel::Guide);
+        assert!(overlay.input.focused, "the player can type right away");
+        let saved = overlay.hub.state().config.games[0].hint_level;
+        assert_eq!(
+            saved,
+            Some(HintLevel::Hint),
+            "only this conversation changes"
+        );
+    }
+
+    #[test]
+    fn the_help_level_stays_put_while_an_answer_is_on_its_way() {
+        let mut overlay = overlay_with_capture();
+        overlay.session_mut(1).unwrap().pending = Some(Pending::new(1));
+        overlay.change_hint_level(&mut Tx::default());
+        assert_eq!(overlay.session_mut(1).unwrap().hint_level, None);
+    }
+
     pub(super) fn overlay_with_capture() -> Overlay {
         let mut overlay = Overlay::new(Hub::new(AppState::in_memory()));
         let capture = Capture {
@@ -2637,6 +2722,7 @@ mod tests {
             favorite_page: None,
             details: false,
             tactics: false,
+            hint_level: None,
             thumbnail: None,
             pending: None,
             note: None,

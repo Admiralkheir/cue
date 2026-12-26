@@ -41,6 +41,16 @@ For tactical decisions, Cue asks for a brief **Now**, **Next** and optional
 lists after streaming finishes. Responses with additional commentary,
 links on separate lines or other formats retain their normal Markdown layout.
 
+### Help level
+
+Choose how much answers give away. **Hint** gives a small clue, **Guide** points
+the way with a first step, and **Full**, the default, tells you what to do. Set it
+under **Models**, override it in a game profile, or select **Help** above the
+question box to change it for the current conversation. The new level applies from
+your next question. Questions about facts on the screen get a direct answer at
+every level. Short plans and highlighted steps appear only with **Full**.
+This is an instruction to the model, so an answer can still give away too much.
+
 ### Dota 2 tactics
 
 Choose **Tactics** before asking or after any answer. Pick a topic to add a

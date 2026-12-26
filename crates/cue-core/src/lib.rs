@@ -19,8 +19,8 @@ pub mod usage;
 
 pub use capture::{Capture, CaptureError, EncodedFrame, capture_focused_window};
 pub use config::{
-    AnswerLanguage, AnswerSettings, Config, ConfigError, Hotkeys, Language, OverlayPosition,
-    OverlaySettings, TextSize, UpdateSettings, WebSearchMode,
+    AnswerLanguage, AnswerSettings, Config, ConfigError, HintLevel, Hotkeys, Language,
+    OverlayPosition, OverlaySettings, TextSize, UpdateSettings, WebSearchMode,
 };
 pub use conversation::{Conversation, Role, Turn};
 pub use games::{GameProfile, find_profile};

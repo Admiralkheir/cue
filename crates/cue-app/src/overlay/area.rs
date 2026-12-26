@@ -224,7 +224,9 @@ mod tests {
         done(&mut overlay, &mut Tx::default());
         let session = overlay.session_mut(1).unwrap();
         assert!(!session.area.is_open());
-        session.conversation.refresh_game(&session.capture, None);
+        session
+            .conversation
+            .refresh_game(&session.capture, None, Default::default());
         assert_eq!(session.conversation.image.as_ref().unwrap().width, 80);
         assert_eq!(session.capture.frame.width, 160);
         session.area.open();
