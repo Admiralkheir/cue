@@ -80,6 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         system: "You are Cue, an assistant for someone playing a video game right now. Lead \
                  with the answer and keep it to a few short sentences."
             .into(),
+        image_turn: 0,
         image: image.map(|jpeg| EncodedFrame {
             width: 0,
             height: 0,
@@ -89,7 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     conversation.push(Role::User, question);
 
-    let key = secrets::api_key(&account.id)?;
+    let key = if account.kind.needs_api_key() {
+        secrets::api_key(&account.id)?
+    } else {
+        None
+    };
     let client = providers::connect(account, key)?;
     eprintln!(
         "asking {model} via {} (effort {effort:?}, search {search})",

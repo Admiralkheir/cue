@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-/// An AI provider Cue can talk to. The user brings their own key for each.
+/// An AI provider Cue can talk to. Hosted providers use the user's own key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     Anthropic,
     OpenAi,
+    Evren,
     OpenCodeZen,
     OpenCodeGo,
     Gemini,
@@ -13,9 +14,10 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 6] = [
+    pub const ALL: [ProviderKind; 7] = [
         ProviderKind::Anthropic,
         ProviderKind::OpenAi,
+        ProviderKind::Evren,
         ProviderKind::OpenCodeZen,
         ProviderKind::OpenCodeGo,
         ProviderKind::Gemini,
@@ -26,6 +28,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Anthropic => "Anthropic (Claude)",
             ProviderKind::OpenAi => "OpenAI",
+            ProviderKind::Evren => "EVREN (SSYZ)",
             ProviderKind::OpenCodeZen => "OpenCode Zen",
             ProviderKind::OpenCodeGo => "OpenCode Go",
             ProviderKind::Gemini => "Google Gemini",
@@ -38,6 +41,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::OpenAi => "open_ai",
+            ProviderKind::Evren => "evren",
             ProviderKind::OpenCodeZen => "open_code_zen",
             ProviderKind::OpenCodeGo => "open_code_go",
             ProviderKind::Gemini => "gemini",
@@ -51,7 +55,7 @@ impl ProviderKind {
     }
 }
 
-/// One provider key the user added. A user may add several, even for the same provider.
+/// One provider account the user added. A user may add several for the same provider.
 ///
 /// The key itself is never stored here: it lives in the OS keychain under `id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +64,7 @@ pub struct ProviderAccount {
     pub kind: ProviderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Overrides the provider's default endpoint, e.g. a remote Ollama host.
+    /// Optional endpoint override. EVREN and Ollama require their fixed endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 }

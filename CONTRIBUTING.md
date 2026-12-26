@@ -61,12 +61,30 @@ the detail. Never log API keys, screenshots, questions, answers or window titles
   seconds after launch.
 - Debug builds can draw a window to a PNG without opening it, with nothing read from the
   keychain or the network: `target/debug/cue --snap settings.png` for the settings
-  (`--scene providers` and so on for its other pages), `--window game-editor` for the
+  (`--scene home` for a configured example, `--scene providers` and so on for its
+  other pages), `--window game-editor` for the
   profile editor and `--window overlay-preview` for the overlay with a sample conversation
   (`--list-scenes` names its other states, for `--scene`). `--script taps.json --at 0.3`
   plays clicks and typing first and draws the frame at that time, which is how a
   transition gets looked at halfway. `--tree out.json` writes the element tree instead.
-  The flags are Rune's; see "Agent tooling" in its README.
+  The flags are Rune's; see "Agent tooling" in its README. Set
+  `CUE_SNAPSHOT_LANGUAGE=tr` to render Turkish text in a snapshot. The snapshot uses
+  in-memory settings and doesn't open an existing instance. Use `--scene usage`,
+  `--scene usage-empty` or `--scene ollama` for the corresponding settings pages.
+  Use `--scene evren` for the EVREN setup form or `--scene evren-ready` for
+  a sample account with a vision model. Neither scene requires a real key.
+  In `--window overlay-preview`, use `--scene refreshed` to inspect a follow-up
+  or `--scene voice` for the dictation prompt. Neither uses live capture or audio.
+  `--scene history`, `--scene history-search`, `--scene history-reader` and
+  `--scene custom` render sample settings. Use `--window overlay-preview --scene favorites`
+  to inspect reusable questions. Try `--scene dota` with either `--window game-editor` or
+  `--window overlay-preview` to inspect role-aware suggestions and preferences.
+  In the overlay preview, `--scene dota-plan` and `--scene dota-compact` show
+  a completed three-step answer. Use the `tactics-toggle` and `tactic-0` keys
+  in a snapshot script to exercise the role-specific draft without sending.
+- On Windows with a Microsoft desktop voice installed, run
+  `cargo test -p cue-app windows_can_synthesize_an_answer_into_memory -- --ignored`
+  to exercise speech synthesis using an in-memory output stream.
 - `cargo run -p cue-core --example capture -- out.jpg 3` captures the frontmost window
   after three seconds, the same way the hotkey does, and saves the JPEG.
 - `cargo run -p cue-core --example ask -- --model claude-haiku-5-5 --effort medium --search searxng "question"`

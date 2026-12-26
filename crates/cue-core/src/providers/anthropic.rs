@@ -186,15 +186,12 @@ impl Anthropic {
 }
 
 fn messages(conversation: &Conversation) -> Vec<Value> {
-    let mut image = conversation.image.as_ref();
     conversation
-        .turns
-        .iter()
-        .map(|turn| match turn.role {
+        .turns_with_image()
+        .map(|(turn, image)| match turn.role {
             Role::User => {
                 let mut content = Vec::new();
-                // The screenshot goes before the first question's text.
-                if let Some(frame) = image.take() {
+                if let Some(frame) = image {
                     content.push(image_block(frame));
                 }
                 content.push(json!({ "type": "text", "text": turn.text }));
@@ -467,10 +464,28 @@ mod tests {
         "capabilities":{"image_input":{"supported":true},
         "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":false},"high":{"supported":true}}}}"#;
 
+    #[test]
+    fn a_refreshed_screenshot_only_reaches_the_new_question() {
+        let mut chat = conversation();
+        let follow_up = chat.turns.pop().unwrap();
+        chat.replace_image(EncodedFrame {
+            width: 1,
+            height: 1,
+            jpeg: vec![42],
+        });
+        chat.turns.push(follow_up);
+        let body = messages(&chat);
+        assert_eq!(body[0]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["content"][0]["type"], "text");
+        assert_eq!(body[2]["content"][0]["source"]["data"], "Kg==");
+        assert_eq!(body[2]["content"][1]["type"], "text");
+    }
+
     fn conversation() -> Conversation {
         Conversation {
             id: "conversation-1".into(),
             system: "be brief".into(),
+            image_turn: 0,
             image: Some(EncodedFrame {
                 width: 2,
                 height: 1,

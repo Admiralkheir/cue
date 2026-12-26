@@ -150,15 +150,12 @@ fn reasons(model: &str) -> bool {
 }
 
 fn input(conversation: &Conversation) -> Vec<Value> {
-    let mut image = conversation.image.as_ref();
     conversation
-        .turns
-        .iter()
-        .map(|turn| match turn.role {
+        .turns_with_image()
+        .map(|(turn, image)| match turn.role {
             Role::User => {
                 let mut content = Vec::new();
-                // The screenshot goes before the first question's text.
-                if let Some(frame) = image.take() {
+                if let Some(frame) = image {
                     content
                         .push(json!({ "type": "input_image", "image_url": http::data_url(frame) }));
                 }
@@ -276,6 +273,7 @@ mod tests {
         Conversation {
             id: "conversation-1".into(),
             system: "be brief".into(),
+            image_turn: 0,
             image: Some(EncodedFrame {
                 width: 1,
                 height: 1,

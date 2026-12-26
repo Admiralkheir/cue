@@ -46,6 +46,16 @@ fn id_matches(model_id: &str, preferred: &str) -> bool {
 /// `tier`, and within it the most preferred model.
 pub fn recommend(tier: Tier, accounts: &[AccountModels<'_>]) -> Option<ModelRef> {
     accounts.iter().find_map(|entry| {
+        // EVREN's catalog varies per key. Don't guess a ranking when there is a choice.
+        if entry.account.kind == ProviderKind::Evren {
+            return match entry.models {
+                [model] if model.vision == Some(true) => Some(ModelRef {
+                    account_id: entry.account.id.clone(),
+                    model: model.id.clone(),
+                }),
+                _ => None,
+            };
+        }
         preferences(entry.account.kind, tier)
             .iter()
             .find_map(|preferred| {
@@ -138,6 +148,30 @@ mod tests {
             recommend(Tier::Fast, &accounts).map(|m| m.model).as_deref(),
             Some("claude-haiku-4-5")
         );
+    }
+
+    #[test]
+    fn evren_recommends_only_a_single_verified_vision_model() {
+        let evren = account("evren-1", ProviderKind::Evren);
+        let pick = |models: &[ModelInfo]| {
+            recommend(
+                Tier::Fast,
+                &[AccountModels {
+                    account: &evren,
+                    models,
+                }],
+            )
+        };
+        let mut listed = models(&["vision-a"]);
+        assert!(pick(&listed).is_none());
+        listed[0].vision = Some(true);
+        assert_eq!(pick(&listed).unwrap().model, "vision-a");
+        listed.push(ModelInfo {
+            id: "vision-b".into(),
+            vision: Some(true),
+            display_name: None,
+        });
+        assert!(pick(&listed).is_none());
     }
 
     #[test]

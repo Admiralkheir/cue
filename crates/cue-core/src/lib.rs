@@ -8,17 +8,19 @@ pub mod capture;
 pub mod config;
 pub mod conversation;
 pub mod games;
+pub mod history;
 pub mod provider;
 pub mod providers;
 pub mod recommend;
 pub mod search;
 pub mod secrets;
 pub mod update;
+pub mod usage;
 
 pub use capture::{Capture, CaptureError, EncodedFrame, capture_focused_window};
 pub use config::{
-    AnswerSettings, Config, ConfigError, Hotkeys, OverlayPosition, OverlaySettings, TextSize,
-    UpdateSettings, WebSearchMode,
+    AnswerLanguage, AnswerSettings, Config, ConfigError, Hotkeys, Language, OverlayPosition,
+    OverlaySettings, TextSize, UpdateSettings, WebSearchMode,
 };
 pub use conversation::{Conversation, Role, Turn};
 pub use games::{GameProfile, find_profile};

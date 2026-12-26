@@ -5,6 +5,7 @@ use cue_core::{Hotkeys, Tier};
 use rune::{AppHandle, Shortcut, ShortcutError, ShortcutId};
 
 use crate::app_state::Hub;
+use crate::i18n::tr;
 use crate::settings::Settings;
 
 /// What a shortcut asks the overlay to do.
@@ -128,10 +129,16 @@ fn describe(err: &ShortcutError, app: &AppHandle<Settings>, shortcut: &Shortcut)
     let shown = chord(shortcut);
     match err {
         ShortcutError::Conflict => match app.shortcut_owner(shortcut) {
-            Some(owner) => format!("{shown} is in use by {owner}"),
-            None => format!("{shown} is already in use"),
+            Some(owner) => format!(
+                "{shown} {} {owner}",
+                tr("is in use by", "kısayolunu kullanan uygulama:")
+            ),
+            None => format!("{shown} {}", tr("is already in use", "zaten kullanımda")),
         },
-        err => format!("{shown} couldn't be registered: {err}"),
+        err => format!(
+            "{shown} {}: {err}",
+            tr("couldn't be registered", "kaydedilemedi")
+        ),
     }
 }
 
@@ -147,13 +154,22 @@ pub fn parse(text: &str) -> Result<Shortcut> {
         })
         .collect::<Vec<_>>()
         .join("+");
-    let shortcut: Shortcut = translated
-        .parse()
-        .map_err(|_| anyhow!("{text:?} isn't a valid shortcut"))?;
+    let shortcut: Shortcut = translated.parse().map_err(|_| {
+        anyhow!(
+            "{text:?} {}",
+            tr("isn't a valid shortcut", "geçerli bir kısayol değil")
+        )
+    })?;
     // A bare Space or Shift+A would take that key away from typing in every app.
-    shortcut
-        .require_modifier()
-        .map_err(|_| anyhow!("{text:?} needs Ctrl, Alt or Cmd, or to be an F key"))?;
+    shortcut.require_modifier().map_err(|_| {
+        anyhow!(
+            "{text:?} {}",
+            tr(
+                "needs Ctrl, Alt or Cmd, or to be an F key",
+                "için Ctrl, Alt, Cmd veya bir işlev tuşu gerekli"
+            )
+        )
+    })?;
     Ok(shortcut)
 }
 
