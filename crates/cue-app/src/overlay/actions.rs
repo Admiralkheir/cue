@@ -47,7 +47,7 @@ pub(super) fn buttons(overlay: &Overlay, k: &Kit) -> Option<El> {
                 } else {
                     ButtonVariant::Outline
                 })
-                .on_press_tx(toggle_playback)
+                .on_press(toggle_playback)
                 .build(k)
                 .key("read-answer")
             }))
@@ -55,7 +55,7 @@ pub(super) fn buttons(overlay: &Overlay, k: &Kit) -> Option<El> {
                 Button::new(label)
                     .variant(ButtonVariant::Outline)
                     .disabled(saved || saving || session.area.is_open())
-                    .on_press_tx(save)
+                    .on_press(save)
                     .build(k)
                     .key("save-chat"),
             ),

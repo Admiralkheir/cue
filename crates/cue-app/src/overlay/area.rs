@@ -204,7 +204,7 @@ pub(super) fn view(session: &Session, theme: &OverlayTheme, k: &Kit) -> El {
             Button::new(tr("Use this area", "Bu alanı kullan"))
                 .variant(ButtonVariant::Contrast)
                 .disabled(picker.mode != Mode::Preview)
-                .on_press_tx(done)
+                .on_press(done)
                 .build(k),
         )
 }

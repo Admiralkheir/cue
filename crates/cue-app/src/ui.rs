@@ -1,6 +1,8 @@
 //! Small pieces the settings window, the game profile editor and the overlay are built from.
 
-use rune::{Color, El, Icon, Spring, TextStyle, Transition, col, el, icon, row, text, tok};
+use rune::{
+    Color, El, Icon, IntoMemoKey, Spring, TextStyle, Transition, col, el, icon, row, text, tok,
+};
 use rune_kit::{Callout, Divider, Keybind, Kit};
 
 pub const TITLE: TextStyle = TextStyle::new(20.0, 600.0);
@@ -131,7 +133,7 @@ pub fn labels(k: &Kit, title: impl Into<String>, description: Option<String>) ->
 /// A card row: what the setting is on the left, its control on the right.
 pub fn setting(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl IntoMemoKey,
     title: impl Into<String>,
     description: Option<String>,
     control: El,
@@ -150,7 +152,7 @@ pub fn setting(
 /// A card row whose control needs the row's whole width: a dropdown, a text field.
 pub fn stacked(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl IntoMemoKey,
     title: impl Into<String>,
     description: Option<String>,
     control: El,
@@ -166,7 +168,7 @@ pub fn stacked(
 }
 
 /// A card row for anything else, with the card's padding.
-pub fn padded(key: impl Into<String>, content: El) -> El {
+pub fn padded(key: impl IntoMemoKey, content: El) -> El {
     col().key(key).w_full().px(14.0).py(12.0).child(content)
 }
 

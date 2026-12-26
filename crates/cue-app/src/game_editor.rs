@@ -646,7 +646,7 @@ fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
             el().key("delete").child(
                 Button::new(tr("Delete profile", "Profili sil"))
                     .variant(ButtonVariant::Ghost)
-                    .on_press_tx(|editor: &mut GameEditor, tx| editor.delete(tx))
+                    .on_press(|editor: &mut GameEditor, tx: &mut Tx| editor.delete(tx))
                     .build(k),
             )
         }));
@@ -742,10 +742,7 @@ pub fn window(hub: &Hub) -> WindowSpec<GameEditor> {
     };
     WindowSpec::new(WINDOW_KEY, spec)
         .state(GameEditor::new(hub.clone()))
-        .options(WindowOptions {
-            visible: false,
-            ..WindowOptions::default()
-        })
+        .options(WindowOptions::default().visible(false))
 }
 
 /// An editor that isn't connected to the other windows. `window` always supplies the real
