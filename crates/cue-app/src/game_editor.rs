@@ -480,7 +480,7 @@ fn appearance_fields(k: &Kit, layer: &mut Vec<El>, editor: &GameEditor) -> El {
     ui::card(k, "appearance", fields)
 }
 
-fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
+fn view(editor: &GameEditor, cx: &mut Cx<GameEditor>) -> El {
     let k = themes::window_kit();
     let k = &*k;
     let mut layer = Vec::new();
@@ -710,6 +710,7 @@ fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
         .key("window")
         .w_full()
         .h_full()
+        .pt(ui::titlebar_space(cx.titlebar_inset()))
         .fill(k.c.page)
         .child(
             el().key("body")

@@ -130,6 +130,13 @@ pub fn labels(k: &Kit, title: impl Into<String>, description: Option<String>) ->
         .children(description.map(|description| hint(k, description).key("description")))
 }
 
+/// How much further down a window's content starts when its close, minimize and zoom buttons
+/// are drawn over it, as on macOS. `titlebar_inset` is what [`rune::Cx::titlebar_inset`]
+/// reports: 0 in full screen and on platforms where the content starts below the title bar.
+pub fn titlebar_space(titlebar_inset: f32) -> f32 {
+    if titlebar_inset > 0.0 { 20.0 } else { 0.0 }
+}
+
 /// A card row: what the setting is on the left, its control on the right.
 pub fn setting(
     k: &Kit,
@@ -211,5 +218,16 @@ impl Notice {
             Notice::Info(text) => Callout::info().description(text.clone()),
             Notice::Error(text) => Callout::danger().description(text.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_moves_down_only_under_window_buttons_drawn_over_it() {
+        assert!(titlebar_space(67.0) > 0.0);
+        assert_eq!(titlebar_space(0.0), 0.0);
     }
 }
