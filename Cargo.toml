@@ -19,7 +19,7 @@ cue-core = { path = "crates/cue-core" }
 # Without Rune's audio and video, image formats, SVG images and spell checking, which Cue
 # doesn't use: they'd add a few megabytes to the app. Leaving out a feature Cue does use may
 # still compile, with that part of Rune doing nothing.
-rune = { git = "https://github.com/anomalyco/rune", rev = "cf543087e295e26461e6aab81a69724462a94dec", default-features = false, features = [
+rune = { git = "https://github.com/anomalyco/rune", rev = "beab7b7543ac1686fb261994479dd2e253b5eb50", default-features = false, features = [
     # Text fields, the tray icon, hotkeys and links.
     "text-edit",
     "desktop-shell",
@@ -27,8 +27,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "cf543087e295e26461e6a
     "accessibility",
     "dbus",
     "x11",
-    # Drawing.
+    # Drawing. Windows has no GPU drawing without "dx12-backend".
     "cpu-boot",
+    "dx12-backend",
     "layer-effects",
     "metal-backend",
     "partial-damage",
@@ -43,7 +44,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "cf543087e295e26461e6a
     # `--snap` and its companions, in debug builds.
     "devtools",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cf543087e295e26461e6aab81a69724462a94dec", default-features = false, features = ["extra-widgets", "markdown"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "beab7b7543ac1686fb261994479dd2e253b5eb50", default-features = false, features = ["extra-widgets", "markdown"] }
 
 # The little of the platform Rune doesn't cover: the frontmost app on macOS and the
 # single-instance event on Windows.
@@ -56,7 +57,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-xcap = "0.10.1"
+xcap = "0.11"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 ureq = "3.4"
 keyring = "4.2"
