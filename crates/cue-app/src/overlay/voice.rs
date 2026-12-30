@@ -152,9 +152,9 @@ pub(super) fn view(overlay: &Overlay, theme: &OverlayTheme, k: &Kit) -> El {
         ), SMALL, theme.muted())))
         .child(row().gap(8.0)
             .children((!listening).then(|| Button::new(tr("Start listening", "Dinlemeye başla"))
-                .variant(ButtonVariant::Contrast).on_press_tx(start).build(k).key("start-listening")))
+                .variant(ButtonVariant::Contrast).on_press(start).build(k).key("start-listening")))
             .child(Button::new(if listening { tr("Cancel", "İptal") } else { tr("Back to draft", "Taslağa dön") })
-                .variant(ButtonVariant::Outline).on_press_tx(close).build(k).key("close-voice")))
+                .variant(ButtonVariant::Outline).on_press(close).build(k).key("close-voice")))
 }
 
 #[cfg(test)]

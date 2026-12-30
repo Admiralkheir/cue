@@ -53,7 +53,8 @@ tests need no API keys or network access.
 
 Cue logs to `~/Library/Logs/Cue` (macOS), `%LOCALAPPDATA%\Cue\logs` (Windows) or
 `~/.local/state/cue` (Linux), one file per day, kept for a week. `CUE_LOG=debug` turns up
-the detail. Never log API keys, screenshots, questions, answers or window titles.
+the detail. Never log API keys, screenshots, questions, answers or window titles. The HTTP
+client writes API keys at `trace`, so Cue drops those lines whatever `CUE_LOG` says.
 
 ## Handy for development
 
@@ -101,21 +102,18 @@ the detail. Never log API keys, screenshots, questions, answers or window titles
 ## Bumping Rune
 
 Cue builds on [Rune](https://github.com/anomalyco/rune), which has no releases yet: apps pin
-a commit of its `dev` branch. Rune also builds against its own patched copies of a few
-crates (winit, wgpu-hal and others), and Cargo doesn't apply a dependency's patches to the
-workspace that uses it, so the root `Cargo.toml` repeats them under `[patch.crates-io]`.
+a commit of its `dev` branch.
 
 To move to a newer Rune:
 
-1. Pick a commit of `dev` and put it in every `rev = "…"` in the root `Cargo.toml`: `rune`,
-   `rune-kit` and each `[patch.crates-io]` line. They must all name the same commit.
-2. Compare the `[patch.crates-io]` list with the one in Rune's root `Cargo.toml` at that
-   commit, and add or drop crates to match. Mirror the change in `.github/dependabot.yml`,
-   which keeps Dependabot away from these crates.
+1. Pick a commit of `dev` and put it in both `rev = "…"` in the root `Cargo.toml`: `rune`
+   and `rune-kit` must name the same commit.
+2. Compare the `default` features in `crates/rune/Cargo.toml` at that commit with the ones
+   Cue turns on. Rune splits parts of itself into new features, and a part that's left out
+   may still compile and do nothing.
 3. If Rune's `rust-toolchain.toml` moved, change ours and the `toolchain:` lines in
    `.github/workflows` to the same version.
-4. `cargo check` must print no "Patch … was not used in the crate graph" warning.
-5. Rune's `CHANGELOG.md` lists what can change an app's look or input without a code
+4. Rune's `CHANGELOG.md` lists what can change an app's look or input without a code
    change. Skim it, run the checks above, and look at the snapshots from "Handy for
    development".
 

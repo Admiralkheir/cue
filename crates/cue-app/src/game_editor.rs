@@ -480,7 +480,7 @@ fn appearance_fields(k: &Kit, layer: &mut Vec<El>, editor: &GameEditor) -> El {
     ui::card(k, "appearance", fields)
 }
 
-fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
+fn view(editor: &GameEditor, cx: &mut Cx<GameEditor>) -> El {
     let k = themes::window_kit();
     let k = &*k;
     let mut layer = Vec::new();
@@ -646,7 +646,7 @@ fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
             el().key("delete").child(
                 Button::new(tr("Delete profile", "Profili sil"))
                     .variant(ButtonVariant::Ghost)
-                    .on_press_tx(|editor: &mut GameEditor, tx| editor.delete(tx))
+                    .on_press(|editor: &mut GameEditor, tx: &mut Tx| editor.delete(tx))
                     .build(k),
             )
         }));
@@ -710,6 +710,7 @@ fn view(editor: &GameEditor, _: &mut Cx<GameEditor>) -> El {
         .key("window")
         .w_full()
         .h_full()
+        .pt(ui::titlebar_space(cx.titlebar_inset()))
         .fill(k.c.page)
         .child(
             el().key("body")
@@ -742,10 +743,7 @@ pub fn window(hub: &Hub) -> WindowSpec<GameEditor> {
     };
     WindowSpec::new(WINDOW_KEY, spec)
         .state(GameEditor::new(hub.clone()))
-        .options(WindowOptions {
-            visible: false,
-            ..WindowOptions::default()
-        })
+        .options(WindowOptions::default().visible(false))
 }
 
 /// An editor that isn't connected to the other windows. `window` always supplies the real

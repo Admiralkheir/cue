@@ -23,9 +23,9 @@ use cue_core::{
     capture::capture_focused, secrets,
 };
 use rune::{
-    Align, Availability, ConfiguredOverlay, Cursor, Cx, El, Key, KeyEvent, KeyPolicy, OverlayInput,
-    OverlayOptions, OverlayPlacement, OverlaySpec, Pixels, ScreenEdge, ScrollSpec, SurfaceFit,
-    TextEdit, TextStyle, Tx, WakeKey, col, el, icon, row, text,
+    Align, Availability, Cursor, Cx, El, Key, KeyEvent, KeyPolicy, OverlayInput, OverlayOptions,
+    OverlayPlacement, OverlaySpec, Pixels, ScreenEdge, ScrollSpec, SurfaceFit, TextEdit, TextStyle,
+    Tx, WakeKey, col, el, icon, row, text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant,
@@ -1222,7 +1222,7 @@ fn suggestions(theme: &OverlayTheme, k: &Kit, questions: Vec<String>, favorites:
             .hover(theme.text().alpha(0.08))
             .press_scale(0.97)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |overlay: &mut Overlay, tx| overlay.suggest(&question, tx))
+            .on_press(move |overlay: &mut Overlay, tx: &mut Tx| overlay.suggest(&question, tx))
             .child(
                 text(caption)
                     .font(SMALL)
@@ -1377,7 +1377,9 @@ fn tactic_buttons(
                 )
                 .hover(color.alpha(0.17))
                 .press_scale(0.97)
-                .on_press_tx(move |overlay: &mut Overlay, tx| overlay.choose_tactic(question, tx))
+                .on_press(move |overlay: &mut Overlay, tx: &mut Tx| {
+                    overlay.choose_tactic(question, tx)
+                })
                 .child(text(label).font(TextStyle::new(12.0, 500.0)).color(color))
         });
     col()
@@ -1445,7 +1447,7 @@ fn request_model_row(
             ))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
-            .on_press_tx(Overlay::change_hint_level)
+            .on_press(Overlay::change_hint_level)
             .build(k)
             .key("hint-level"),
         )
@@ -1691,7 +1693,7 @@ fn session_view(
                 .disabled(
                     model.is_none() || session.refreshing || overlay.input.text.trim().is_empty(),
                 )
-                .on_press_tx(|overlay: &mut Overlay, tx| overlay.submit(tx))
+                .on_press(|overlay: &mut Overlay, tx: &mut Tx| overlay.submit(tx))
                 .build(k)
         };
         let mut question = TextInput::new(&overlay.input)
@@ -2155,7 +2157,7 @@ fn poll_overlay(overlay: &mut Overlay, _: f64, tx: &mut Tx) -> bool {
 /// The overlay as Rune should make it: where the player last left it, or in the top-right
 /// corner of the primary display, above the game and without taking its focus. While idle it
 /// lets clicks through to the game.
-pub fn configure(hub: &Hub) -> ConfiguredOverlay<Overlay> {
+pub fn configure(hub: &Hub) -> OverlaySpec<Overlay> {
     let (saved, text_size, wide) = {
         let state = hub.state();
         (
@@ -2166,27 +2168,23 @@ pub fn configure(hub: &Hub) -> ConfiguredOverlay<Overlay> {
     };
     // The system's text size isn't known until the overlay is drawn; it's resized then.
     let size = window_size(zoom_for(text_size, 1.0), wide);
-    OverlaySpec {
-        name: "Cue",
-        size,
-        edge: ScreenEdge::Top,
-        margin: MARGIN,
-        align: Align::End,
-        inset: MARGIN,
-        interactive: true,
-        view,
-    }
-    .options(OverlayOptions {
-        placement: saved.map(|position| placement_at(position, size)),
-        // The overlay takes the keyboard when asked to, never by just being shown.
-        keys: KeyPolicy::OnDemand,
-        input: OverlayInput::None,
-        ..OverlayOptions::default()
-    })
-    .on_key(on_key)
-    .on_focus(on_focus)
-    .on_availability(on_availability)
-    .poll(poll_overlay)
+    OverlaySpec::new("Cue", size, view)
+        .edge(ScreenEdge::Top)
+        .margin(MARGIN)
+        .align(Align::End)
+        .inset(MARGIN)
+        .interactive(true)
+        .options(OverlayOptions {
+            placement: saved.map(|position| placement_at(position, size)),
+            // The overlay takes the keyboard when asked to, never by just being shown.
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::None,
+            ..OverlayOptions::default()
+        })
+        .on_key(on_key)
+        .on_focus(on_focus)
+        .on_availability(on_availability)
+        .poll(poll_overlay)
 }
 
 fn placement_at(position: OverlayPosition, (width, height): (f32, f32)) -> OverlayPlacement {
@@ -2720,10 +2718,7 @@ pub mod preview {
                 view,
             )
         };
-        WindowSpec::new(WINDOW_KEY, spec).options(WindowOptions {
-            visible: false,
-            ..WindowOptions::default()
-        })
+        WindowSpec::new(WINDOW_KEY, spec).options(WindowOptions::default().visible(false))
     }
 }
 

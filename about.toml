@@ -22,3 +22,7 @@ accepted = [
     "Unlicense",
     "Zlib",
 ]
+
+# The Inter font Rune embeds.
+[rune-text-fonts]
+accepted = ["OFL-1.1"]

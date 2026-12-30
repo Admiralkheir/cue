@@ -815,7 +815,13 @@ fn nav_row(k: &Kit, page: Page, selected: bool, attention: bool) -> El {
         .children(attention.then(|| dot(k.c.warning.icon).key("attention")))
 }
 
-fn sidebar(k: &Kit, settings: &Settings, state: &AppState, setup: &Setup) -> El {
+fn sidebar(
+    k: &Kit,
+    settings: &Settings,
+    state: &AppState,
+    setup: &Setup,
+    titlebar_space: f32,
+) -> El {
     let rows = Page::ALL
         .into_iter()
         .map(|page| nav_row(k, page, page == settings.page, setup.needs(page)));
@@ -838,6 +844,7 @@ fn sidebar(k: &Kit, settings: &Settings, state: &AppState, setup: &Setup) -> El 
         .w(196.0)
         .h_full()
         .padding(12.0)
+        .pt(12.0 + titlebar_space)
         .gap(2.0)
         .fill(k.c.layer_01)
         .child(
@@ -2345,7 +2352,7 @@ fn overlay_page(k: &Kit, state: &AppState) -> Vec<El> {
             .fill(theme.swatch())
             .cursor(Cursor::Pointer)
             .press_scale(0.97)
-            .on_press_tx(move |settings: &mut Settings, tx| settings.set_theme(theme.id, tx))
+            .on_press(move |settings: &mut Settings, tx: &mut Tx| settings.set_theme(theme.id, tx))
             .child(el().size(12.0, 12.0).radius(6.0).fill(theme.accent()))
             .child(text(theme.label()).font(BODY).color(theme.text()))
     });
@@ -2639,7 +2646,7 @@ fn update_button(k: &Kit, release: &Release, blocked: bool) -> El {
                 .replace("{version}", &release.version),
         )
         .variant(ButtonVariant::Contrast)
-        .on_press_tx(|settings: &mut Settings, tx| settings.open_url(RELEASES_URL, tx))
+        .on_press(|settings: &mut Settings, tx: &mut Tx| settings.open_url(RELEASES_URL, tx))
         .build(k);
     }
     let label = tr("Update to {version}", "{version} sürümüne güncelle")
@@ -2682,7 +2689,7 @@ fn update_banner(k: &Kit, status: &UpdateStatus) -> Option<El> {
                 .action(
                     Button::new(tr("What's new", "Yenilikler"))
                         .variant(ButtonVariant::Ghost)
-                        .on_press_tx(move |settings: &mut Settings, tx| {
+                        .on_press(move |settings: &mut Settings, tx: &mut Tx| {
                             settings.open_url(&notes_url, tx)
                         })
                         .build(k),
@@ -2892,7 +2899,7 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
         match dir {
             Some(dir) => Button::new(tr("Open folder", "Klasörü aç"))
                 .variant(ButtonVariant::Outline)
-                .on_press_tx(move |settings: &mut Settings, tx| {
+                .on_press(move |settings: &mut Settings, tx: &mut Tx| {
                     // The folder only exists once something has been logged.
                     let _ = std::fs::create_dir_all(&dir);
                     if let Err(err) = tx.open_path(&dir) {
@@ -2924,7 +2931,7 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
                 ),
                 Button::new(tr("Report a bug", "Hata bildir"))
                     .variant(ButtonVariant::Outline)
-                    .on_press_tx(|settings: &mut Settings, tx| {
+                    .on_press(|settings: &mut Settings, tx: &mut Tx| {
                         settings.open_url(BUG_REPORT_URL, tx)
                     })
                     .build(k),
@@ -2951,7 +2958,8 @@ fn about_page(k: &Kit, state: &AppState) -> Vec<El> {
     ]
 }
 
-pub fn view(settings: &Settings, _: &mut Cx<Settings>) -> El {
+pub fn view(settings: &Settings, cx: &mut Cx<Settings>) -> El {
+    let titlebar_space = ui::titlebar_space(cx.titlebar_inset());
     let k = themes::window_kit();
     let k = &*k;
     let mut layer = Vec::new();
@@ -3023,6 +3031,7 @@ pub fn view(settings: &Settings, _: &mut Cx<Settings>) -> El {
         .shrink()
         .min_w(0.0)
         .h_full()
+        .pt(titlebar_space)
         .child(banners)
         .child(
             el().key("pages")
@@ -3037,7 +3046,7 @@ pub fn view(settings: &Settings, _: &mut Cx<Settings>) -> El {
         .w_full()
         .h_full()
         .fill(k.c.page)
-        .child(sidebar(k, settings, &state, &setup))
+        .child(sidebar(k, settings, &state, &setup, titlebar_space))
         .child(content);
     rune_kit::root(window, layer)
 }

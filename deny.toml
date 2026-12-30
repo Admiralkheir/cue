@@ -31,6 +31,9 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+# The Inter font Rune embeds. OFL-1.1 lets an app ship it as long as its license comes along,
+# which `cargo about` takes care of.
+exceptions = [{ allow = ["OFL-1.1"], crate = "rune-text-fonts" }]
 
 [bans]
 # Rune and xcap pull in several versions of windows-rs and objc2.

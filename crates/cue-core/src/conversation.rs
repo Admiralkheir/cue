@@ -86,11 +86,11 @@ impl Conversation {
             .push_str(" Keep names of on-screen controls and items as displayed in the game.");
     }
 
-    /// The copy to send. Smaller models forget a limit set far above the question, so it's
-    /// repeated right under it, where the player never sees it.
+    /// The copy to send. Smaller models forget a limit or a language set far above the
+    /// question, so both are repeated right under it, where the player never sees them.
     pub fn for_request(&self, hint_level: HintLevel, language: AnswerLanguage) -> Self {
         let mut request = self.clone();
-        let reminder = match hint_level {
+        let limit = match hint_level {
             HintLevel::Hint => {
                 "Give one small clue only. Don't work anything out and don't say the answer."
             }
@@ -98,12 +98,21 @@ impl Conversation {
                 "Name the approach and the first step only. Don't work out the rest and don't \
                  say the answer."
             }
-            HintLevel::Full => return request,
+            HintLevel::Full => "",
+        };
+        let limit = if limit.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "If this asks for a plain fact on the screen, like health or money, just say it. \
+                 Otherwise: {limit} "
+            )
         };
         if let Some(question) = request.turns.last_mut()
             && question.role == Role::User
         {
-            // Without this, an English reminder gets English answers to other languages.
+            // Without this, an English prompt or reminder gets English answers to other
+            // languages.
             let language = match language {
                 AnswerLanguage::Turkish => "Turkish",
                 AnswerLanguage::English => "English",
@@ -111,8 +120,7 @@ impl Conversation {
                 AnswerLanguage::Auto => "the language of the question above",
             };
             question.text.push_str(&format!(
-                "\n\n(Cue's reminder: If this asks for a plain fact on the screen, like health or \
-                 money, just say it. Otherwise: {reminder} Answer in {language}.)"
+                "\n\n(Cue's reminder: {limit}Answer in {language}.)"
             ));
         }
         request
@@ -422,8 +430,11 @@ mod tests {
         chat.turns[2].text = "Kasanın şifresi ne?".into();
         let turkish = chat.for_request(HintLevel::Guide, AnswerLanguage::Auto);
         assert!(turkish.turns[2].text.contains("Answer in Turkish"));
-        let full = chat.for_request(HintLevel::Full, AnswerLanguage::Turkish);
-        assert_eq!(full.turns, chat.turns);
+        let full = chat.for_request(HintLevel::Full, AnswerLanguage::Auto);
+        assert_eq!(
+            full.turns[2].text, "Kasanın şifresi ne?\n\n(Cue's reminder: Answer in Turkish.)",
+            "the full solution has nothing to hold back"
+        );
     }
 
     #[test]
