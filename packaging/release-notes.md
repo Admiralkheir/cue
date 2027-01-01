@@ -1,7 +1,8 @@
 ## Installing
 
-These builds aren't code-signed yet, so your system asks before running them the first
-time. Check a download against `SHA256SUMS.txt` if you like.
+Apple hasn't notarized the macOS build and the Windows build isn't signed, so your
+system asks before running them the first time. Check a download against
+`SHA256SUMS.txt` if you like.
 
 **macOS** (13 or later, Apple silicon or Intel): unzip and move `Cue.app` to
 Applications. On first launch macOS says it can't verify the developer: open
