@@ -157,7 +157,8 @@ only for models advertising tool support. Cue does not enable EVREN-hosted tools
 ## Local vision models
 
 Start Ollama on this computer with a vision model installed. Under **Providers**,
-choose **Ollama (local)** and connect, then choose the installed model under
+choose **Ollama (local)** and connect. If it's the only vision model installed, Cue
+selects it for shortcuts that don't have a model yet. Otherwise choose one under
 **Models & answers**. Check game-specific model overrides too. Cue uses the
 local service at `http://127.0.0.1:11434` without an API key, lists models
 reporting vision support, and checks the selected model again before each request.
@@ -191,19 +192,19 @@ search charges and other fees can make the estimate differ from a bill.
   screenshot with a hotkey or the Refresh button.
   Keys are stored in the OS keychain. No telemetry.
 
-## Planned for the first release
+## Features
 
-- [x] Translucent, always-on-top, click-through overlay (borderless/windowed games)
-- [x] Global hotkeys for the fast and deep tiers
-- [x] Capture of the game window only
-- [x] Streaming answers with follow-up questions on the same capture
-- [x] Game detection from the active window, plus per-game profiles (notes and models)
-- [x] Providers: Anthropic, OpenAI, EVREN (SSYZ), Google Gemini, OpenCode Zen and OpenCode Go
-- [x] Thinking effort per tier, and web search through the provider or SearXNG
-- [x] Local vision models through Ollama
-- [x] Refresh the image within a conversation and keep the selected area
-- [x] Voice questions with Windows desktop speech recognition
-- [x] Session usage and optional model-specific token cost estimates
+- Translucent, always-on-top, click-through overlay (borderless/windowed games)
+- Global hotkeys for the fast and deep tiers
+- Capture of the game window only
+- Streaming answers with follow-up questions on the same capture
+- Game detection from the active window, plus per-game profiles (notes and models)
+- Providers: Anthropic, OpenAI, EVREN (SSYZ), Google Gemini, OpenCode Zen and OpenCode Go
+- Thinking effort per tier, and web search through the provider or SearXNG
+- Local vision models through Ollama
+- Refresh the image within a conversation and keep the selected area
+- Voice questions with Windows desktop speech recognition
+- Session usage and optional model-specific token cost estimates
 
 Windows and macOS are both first-class targets; so far Cue has been run on macOS and
 built and tested in CI on Windows. Linux builds are experimental and haven't been run
@@ -214,8 +215,9 @@ since Cue moved to Rune: the overlay needs X11 or a Wayland compositor with laye
 
 Get the latest build from [Releases](https://github.com/Admiralkheir/cue/releases):
 a universal `Cue.app` for macOS 13+, a zip with `cue.exe` for Windows 10/11, and a
-tarball for Linux (x86_64, experimental). The builds aren't code-signed yet, so macOS
-and Windows ask before the first launch; the release notes say how to get past that.
+tarball for Linux (x86_64, experimental). `Cue.app` is signed with Cue's own certificate
+but not notarized by Apple, and the Windows build isn't signed, so both systems ask
+before the first launch; the release notes say how to get past that.
 
 ## Building
 

@@ -21,7 +21,7 @@ pub struct AccountModels<'a> {
     pub models: &'a [ModelInfo],
 }
 
-/// Preferred model ids for a provider and tier, best first.
+/// Preferred model ids for a provider and tier, best first. Every one takes images.
 fn preferences(kind: ProviderKind, tier: Tier) -> &'static [&'static str] {
     match (kind, tier) {
         (
@@ -31,9 +31,19 @@ fn preferences(kind: ProviderKind, tier: Tier) -> &'static [&'static str] {
         (
             ProviderKind::Anthropic | ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo,
             Tier::Deep,
-        ) => &["claude-sonnet-5-5", "claude-sonnet-5", "claude-opus-5-5"],
-        // TODO: OpenAI, Gemini and Ollama preferences get added with their providers.
-        _ => &[],
+        ) => &[
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+        ],
+        (ProviderKind::OpenAi, Tier::Fast) => &["gpt-6-luna", "gpt-6.1-terra"],
+        (ProviderKind::OpenAi, Tier::Deep) => &["gpt-6.2-sol", "gpt-6.1-terra"],
+        (ProviderKind::Gemini, Tier::Fast) => &["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        (ProviderKind::Gemini, Tier::Deep) => &["gemini-4-neon", "gemini-helium"],
+        // Their models depend on the key or the computer; see `recommend`.
+        (ProviderKind::Evren | ProviderKind::Ollama, _) => &[],
     }
 }
 
@@ -46,8 +56,12 @@ fn id_matches(model_id: &str, preferred: &str) -> bool {
 /// `tier`, and within it the most preferred model.
 pub fn recommend(tier: Tier, accounts: &[AccountModels<'_>]) -> Option<ModelRef> {
     accounts.iter().find_map(|entry| {
-        // EVREN's catalog varies per key. Don't guess a ranking when there is a choice.
-        if entry.account.kind == ProviderKind::Evren {
+        // EVREN's catalog varies per key, and Ollama lists whatever is installed. Don't
+        // guess a ranking when there is a choice.
+        if matches!(
+            entry.account.kind,
+            ProviderKind::Evren | ProviderKind::Ollama
+        ) {
             return match entry.models {
                 [model] if model.vision == Some(true) => Some(ModelRef {
                     account_id: entry.account.id.clone(),
@@ -151,38 +165,72 @@ mod tests {
     }
 
     #[test]
-    fn evren_recommends_only_a_single_verified_vision_model() {
-        let evren = account("evren-1", ProviderKind::Evren);
-        let pick = |models: &[ModelInfo]| {
-            recommend(
-                Tier::Fast,
-                &[AccountModels {
-                    account: &evren,
-                    models,
-                }],
-            )
-        };
-        let mut listed = models(&["vision-a"]);
-        assert!(pick(&listed).is_none());
-        listed[0].vision = Some(true);
-        assert_eq!(pick(&listed).unwrap().model, "vision-a");
-        listed.push(ModelInfo {
-            id: "vision-b".into(),
-            vision: Some(true),
-            display_name: None,
-        });
-        assert!(pick(&listed).is_none());
+    fn recommends_openai_and_gemini_models_for_each_tier() {
+        for (kind, listed, fast, deep) in [
+            (
+                ProviderKind::OpenAi,
+                models(&[
+                    "gpt-6-luna",
+                    "gpt-6.1-terra",
+                    "gpt-6.2-sol",
+                    "gpt-6.3-astra",
+                ]),
+                "gpt-6-luna",
+                "gpt-6.2-sol",
+            ),
+            (
+                ProviderKind::Gemini,
+                models(&["gemini-3.5-flash-lite", "gemini-4-neon", "gemini-helium"]),
+                "gemini-3.5-flash-lite",
+                "gemini-4-neon",
+            ),
+        ] {
+            let account = account("a", kind);
+            let accounts = [AccountModels {
+                account: &account,
+                models: &listed,
+            }];
+            let pick = |tier| recommend(tier, &accounts).map(|m| m.model);
+            assert_eq!(pick(Tier::Fast).as_deref(), Some(fast));
+            assert_eq!(pick(Tier::Deep).as_deref(), Some(deep));
+        }
+    }
+
+    #[test]
+    fn evren_and_ollama_recommend_only_a_single_verified_vision_model() {
+        for kind in [ProviderKind::Evren, ProviderKind::Ollama] {
+            let account = account("a", kind);
+            let pick = |models: &[ModelInfo]| {
+                recommend(
+                    Tier::Fast,
+                    &[AccountModels {
+                        account: &account,
+                        models,
+                    }],
+                )
+            };
+            let mut listed = models(&["vision-a"]);
+            assert!(pick(&listed).is_none());
+            listed[0].vision = Some(true);
+            assert_eq!(pick(&listed).unwrap().model, "vision-a");
+            listed.push(ModelInfo {
+                id: "vision-b".into(),
+                vision: Some(true),
+                display_name: None,
+            });
+            assert!(pick(&listed).is_none());
+        }
     }
 
     #[test]
     fn no_recommendation_without_a_known_model() {
-        let ollama = account("l", ProviderKind::Ollama);
-        let listed = models(&["llava"]);
+        let openai = account("o", ProviderKind::OpenAi);
+        let listed = models(&["some-openai-model"]);
         assert_eq!(
             recommend(
                 Tier::Fast,
                 &[AccountModels {
-                    account: &ollama,
+                    account: &openai,
                     models: &listed
                 }]
             ),
